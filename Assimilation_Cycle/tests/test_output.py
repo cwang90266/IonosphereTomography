@@ -229,6 +229,29 @@ class TestObservationOperatorSumPlot:
         for ax in geo_axes:
             assert isinstance(ax.projection, ccrs.NorthPolarStereo)
 
+    def test_overlay_los_applies_axes_extent_filter(self, monkeypatch):
+        """Regression test for the 2026-11-28 investigation: this
+        function's LOS ground-track overlay passed raw lon/lat straight
+        into a transform=ccrs.Geodetic() scatter with no extent-based
+        filtering, exposing it to the same GEOS "LinearRing" risk that
+        motivated adding _within_axes_extent for
+        plot_observations_geolocation's RO tracks. Confirms the filter is
+        actually wired in: if it drops every point, no LOS scatter is
+        drawn at all."""
+        pytest.importorskip("cartopy")
+        altitude = np.linspace(100.0, 500.0, 5)
+        edp = _make_rectangle_with_mesh(altitude)
+        entry = _radial_ray_entry(edp, 3.0, 2.0, alt_top_km=500.0)
+
+        monkeypatch.setattr(
+            output, "_within_axes_extent",
+            lambda ax, lon, lat: np.zeros(np.asarray(lon).shape, dtype=bool),
+        )
+        fig = output.plot_observation_operator_sum(edp, entry, altitudes=(250,), overlay_los=True)
+        ax = fig.axes[0]
+        los_scatters = [c for c in ax.collections if (c.get_label() or "").startswith("LOS")]
+        assert los_scatters == []
+
 
 class TestObservationOperatorSumCombinedPlot:
     def test_combines_multiple_entries(self):
@@ -260,6 +283,27 @@ class TestObservationOperatorSumCombinedPlot:
         assert len(geo_axes) >= 1
         for ax in geo_axes:
             assert isinstance(ax.projection, ccrs.NorthPolarStereo)
+
+    def test_overlay_los_applies_axes_extent_filter(self, monkeypatch):
+        """Same regression as TestObservationOperatorSumPlot's equivalent
+        test -- this function's pooled LOS ground-track overlay had the
+        same unfiltered transform=ccrs.Geodetic() scatter."""
+        pytest.importorskip("cartopy")
+        altitude = np.linspace(100.0, 500.0, 5)
+        edp = _make_rectangle_with_mesh(altitude)
+        e1 = _radial_ray_entry(edp, 3.0, 2.0, alt_top_km=500.0, label="ro1")
+        e2 = _radial_ray_entry(edp, 5.0, 5.0, alt_top_km=500.0, label="ro2")
+
+        monkeypatch.setattr(
+            output, "_within_axes_extent",
+            lambda ax, lon, lat: np.zeros(np.asarray(lon).shape, dtype=bool),
+        )
+        fig = output.plot_observation_operator_sum_combined(
+            edp, [e1, e2], altitudes=(250,), overlay_los=True,
+        )
+        ax = fig.axes[0]
+        los_scatters = [c for c in ax.collections if (c.get_label() or "").startswith("LOS")]
+        assert los_scatters == []
 
     def test_sum_differs_from_a_single_entry(self):
         """The combined sum should reflect both entries, not just one --
