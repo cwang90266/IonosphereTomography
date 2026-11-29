@@ -98,6 +98,7 @@ EnKF solve at all -- same "save once, replot forever" philosophy as
 from __future__ import annotations
 
 import json
+import traceback
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1065,10 +1066,22 @@ def _build_batch_isr_matches_from_saved(
 
 
 def _save_fig(fig_or_ax, path: Path, written: list[Path]) -> None:
+    """Saves even on a rendering failure (e.g. a cartopy/GEOS ``LinearRing``
+    exception raised lazily during the draw pass ``bbox_inches="tight"``
+    forces) without raising -- a replot batch over many run trees must
+    finish and report what it could, matching
+    ``Assimilation_Cycle.package_run._savefig``'s own 2026-11-28 fix. A
+    failed save is simply not appended to ``written``."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fig = fig_or_ax.figure if hasattr(fig_or_ax, "figure") else fig_or_ax
-    fig.savefig(path, dpi=130, bbox_inches="tight")
-    plt.close(fig)
+    try:
+        fig.savefig(path, dpi=130, bbox_inches="tight")
+    except Exception:
+        traceback.print_exc()
+        print(f"[isr_comparison] WARNING: saving plot to {path} failed; continuing without it.")
+        return
+    finally:
+        plt.close(fig)
     written.append(path)
 
 

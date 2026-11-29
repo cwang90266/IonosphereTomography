@@ -92,7 +92,19 @@ def _savefig(fig_or_ax_or_axes, path: Path) -> None:
     ``Parameterized_EDPSamples.plot_reconstruction_error_statistics``'s
     ``plt.subplots(1, 2, ...)`` return) -- every plotting function used
     in this module returns one of these three shapes. A no-op when
-    ``fig_or_ax_or_axes`` is ``None`` -- the ``_safe_plot`` failure case."""
+    ``fig_or_ax_or_axes`` is ``None`` -- the ``_safe_plot`` failure case.
+
+    The actual ``fig.savefig(...)`` call below is itself wrapped in a
+    try/except, not just the plot-construction step guarded by
+    ``_safe_plot`` -- cartopy defers clipping its feature geometries
+    (land/ocean/coastline, gridlines) against the axes extent to *draw*
+    time, not to when ``add_feature``/``set_extent`` is called, and
+    ``bbox_inches="tight"`` forces exactly that draw pass here. A 2026-11-27
+    fix that only wrapped plot construction (``_safe_plot``) therefore
+    still let a GEOS ``LinearRing`` failure (same extreme-extent cause)
+    propagate from *this* line and fail the run on a later server
+    attempt -- confirmed 2026-11-28. ``plt.close(fig)`` always runs (even
+    on a failed save) so a figure is never leaked."""
     if fig_or_ax_or_axes is None:
         return
     path = Path(path)
@@ -101,8 +113,13 @@ def _savefig(fig_or_ax_or_axes, path: Path) -> None:
     if isinstance(obj, (list, tuple, np.ndarray)):
         obj = obj.flat[0] if isinstance(obj, np.ndarray) else obj[0]
     fig = obj.figure if hasattr(obj, "figure") else obj
-    fig.savefig(path, dpi=130, bbox_inches="tight")
-    plt.close(fig)
+    try:
+        fig.savefig(path, dpi=130, bbox_inches="tight")
+    except Exception:
+        traceback.print_exc()
+        print(f"[run_package] WARNING: saving plot to {path} failed; continuing without it.")
+    finally:
+        plt.close(fig)
 
 
 def _save_csv(df, path: Path) -> None:

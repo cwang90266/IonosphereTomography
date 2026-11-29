@@ -42,6 +42,7 @@ mesh-lookup-is-altitude-independent shortcut
 
 from __future__ import annotations
 
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -320,10 +321,20 @@ def load_impact_vectors(path: str | Path) -> SavedImpactVectors:
 
 
 def _save_fig(fig_or_ax, path: Path) -> Path:
+    """Saves even on a rendering failure (e.g. a cartopy/GEOS ``LinearRing``
+    exception raised lazily during the draw pass ``bbox_inches="tight"``
+    forces) without raising -- a replot batch over many run trees must
+    finish and report what it could, matching
+    ``Assimilation_Cycle.package_run._savefig``'s own 2026-11-28 fix."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fig = fig_or_ax.figure if hasattr(fig_or_ax, "figure") else fig_or_ax
-    fig.savefig(path, dpi=130, bbox_inches="tight")
-    plt.close(fig)
+    try:
+        fig.savefig(path, dpi=130, bbox_inches="tight")
+    except Exception:
+        traceback.print_exc()
+        print(f"[impact_vectors] WARNING: saving plot to {path} failed; continuing without it.")
+    finally:
+        plt.close(fig)
     return path
 
 

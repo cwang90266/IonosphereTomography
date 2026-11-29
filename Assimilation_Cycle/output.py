@@ -400,6 +400,8 @@ def plot_observation_operator_sum(
         if overlay_los:
             near = np.abs(los_alts - actual_alt) <= los_alt_tol_km
             if np.any(near):
+                near = near & _within_axes_extent(ax, los_lons, los_lats)
+            if np.any(near):
                 alpha = los_alpha if los_alpha is not None else _adaptive_los_alpha(int(near.sum()))
                 ax.scatter(los_lons[near], los_lats[near], s=1.0, c="red",
                            transform=ccrs.Geodetic(), zorder=6, alpha=alpha,
@@ -810,14 +812,19 @@ def _within_axes_extent(ax, lon: np.ndarray, lat: np.ndarray, pad_frac: float = 
     projection anyway.
 
     Guards :func:`plot_observations_geolocation`'s RO tangent-point
-    overlay (2026-11-27 user report): an extreme/far-outside point handed
-    to a ``transform=ccrs.Geodetic()`` line plot forces cartopy to clip a
-    geodesic against the axes boundary, which is exactly the kind of GEOS
-    ring operation that can raise ``IllegalArgumentException: Points of
-    LinearRing do not form a closed linestring`` on a degenerate case.
+    overlay (2026-11-27 user report), and (2026-11-28, confirmed from a
+    real failed run's partial artifacts: every successfully-saved plot
+    preceded these two in package_run.py's call order, and nothing past
+    them was ever written) :func:`plot_observation_operator_sum`/
+    :func:`plot_observation_operator_sum_combined`'s LOS ground-track
+    overlay: an extreme/far-outside point handed to a
+    ``transform=ccrs.Geodetic()`` line/scatter plot forces cartopy to clip
+    a geodesic against the axes boundary, which is exactly the kind of
+    GEOS ring operation that can raise ``IllegalArgumentException: Points
+    of LinearRing do not form a closed linestring`` on a degenerate case.
     Dropping far-outside points before plotting avoids handing cartopy
-    that geometry in the first place, rather than trying to catch the
-    failure after the fact.
+    that geometry in the first place, rather than relying solely on
+    ``package_run._savefig``'s try/except around the deferred render.
     """
     lon = np.asarray(lon, dtype=float)
     lat = np.asarray(lat, dtype=float)
@@ -975,6 +982,8 @@ def plot_observation_operator_sum_combined(
                          scalar_label=f"sum(H) [{actual_alt:.0f} km]")
         if overlay_los:
             near = np.abs(los_alts - actual_alt) <= los_alt_tol_km
+            if np.any(near):
+                near = near & _within_axes_extent(ax, los_lons, los_lats)
             if np.any(near):
                 alpha = los_alpha if los_alpha is not None else _adaptive_los_alpha(int(near.sum()))
                 ax.scatter(los_lons[near], los_lats[near], s=1.0, c="red",
