@@ -127,7 +127,7 @@ CENTER_SITE = "MIL"  # === Edit here ===  switch between MIL/TRO/SVL
 RUN_DATE_RANGE = ("2025-08-25", "2025-08-29")  # === Edit here ===
 
 # Observation ROI radius, also dynamic to run label and message
-ROI_RADIUS_KM = 4000.0  # === Edit here ===
+ROI_RADIUS_KM = 3000.0  # === Edit here ===
 
 # Diagonal covariance boost amplitude. Example 0.3 becomes "Op3Boost" in the label.
 BOOST_AMPLITUDE = 0.3  # === Edit here ===
@@ -246,7 +246,7 @@ BOOST_TAG = _boost_tag(BOOST_AMPLITUDE)
 LABEL_OF_EACH_RUN = (
     f"{CENTER_SITE}_{RUN_RANGE_TAG}_"
     f"ROI{ROI_RADIUS_KM:g}kmRadius_{BOOST_TAG}Boost"
-    f"_PowerLaw1p1Spline_200kmHorizontalBoostScale"
+    f"_PowerLaw1p1Spline_200kmHorizontalBoostScale_10TECUObsErr"
 )
 
 # Keep the run message synchronized automatically with the generated label.
@@ -348,7 +348,8 @@ MIN_RO_PROFILES = int(
 
 N_ENSEMBLE = 2000
 MAX_TEC_PER_BATCH = 100_000
-OBS_SIGMA_TECU = 5.0
+OBS_SIGMA_TECU = 10.0
+#OBS_SIGMA_TECU = 5.0
 ANALYSIS_RNG_SEED = 777
 
 # Diagonal covariance boost configuration.
