@@ -290,6 +290,12 @@ Parameters defined so far (defaults confirmed 2026-12-01):
 | `edp.iono_bottomside_only` | true | S7, S8 | No |
 | `edp.gate_weighting` | none | S7, S8 | No |
 | `summary.batch_reduce` | mean | S7, S8 L3 scalars | No |
+| `isr.rel_sigma_floor` ($\rho_{\min}$) | 0.05 | S7u, S11 | No |
+| `isr.reliable_rel_sigma` ($\rho_{\max}$) | 0.3 | S7u | No |
+| `s11.r_max_dex` | 0.1 dex | S11 flag | No |
+| `s11.max_iter`, `s11.rtol` | 50, $10^{-6}$ | S11 | Yes (needs decoding) |
+| `s11b.huber_k` | 2 | S11b | Yes |
+| `s11b.z_max` | 3.5 | S11b flag | No (per-RO values stored) |
 
 **Keeping threshold changes cheap.** Threshold and summary parameters act on the per-RO-profile table
 `ro_geometry`, so changing them never needs staging. For the band-dependent H7 variant, `ro_geometry` also
@@ -1145,6 +1151,182 @@ retrievals are expected to be less reliable than F-region ones, both in the mode
 gates. E statistics are therefore reported with their gate counts and `e_peak_type`, so they can be filtered
 or down-weighted in the evaluation.
 
+### 8.0d Proposed characteristics from the analysis plan — to be specified
+
+These are needed by Section 9 (Q3 stability, Q7 diagnosis). Outlines are given in 9.2.3 and 9.3 (Q7). Full
+definitions will follow the template above once agreed.
+
+| # | Name | Purpose | Inputs | Status |
+|---|---|---|---|---|
+| S10 | `impact_attribution` | per-RO contribution to the analysis increment at each station; alignment with the ISR correction | `impact_vectors/<station>/batchNNNN_data.nc` (runs since 2026-11-05) | proposed |
+| S7u | `edp_err_uncertainty` | S7 measured against the ISR's own uncertainty; reliable-gate RMSE (8.0d.2) | ISR `Ne_standard_deviation` | specified |
+| S11 | `representation_error` | best achievable profile error of the style's parameterization at the station: context for S7 (8.0d.3) | `*_parameterized.nc`, validation profile | specified |
+| S11b | `tec_best_fit` | best achievable fit to the measured TEC; per-RO misfit at that fit flags inconsistent RO data (8.0d.4) | $H$, ray data, `*_parameterized.nc`, ensembles | specified; on demand |
+| S12 | `spread_error` | ensemble spread vs actual error at the station, per band | Tier R station profiles (mean, spread) | proposed |
+| S13 | `physicality` | negative or non-finite densities, number of F-layer peaks, extreme gradients | decoded ensembles / Tier R | proposed |
+| H8 | `isr_ionosonde_consistency` | bottomside agreement between ISR and ionosonde, per station and hour | validation data only | proposed |
+
+#### 8.0d.1 ISR uncertainty and filled gates (used by S7u, S11)
+
+The ISR products carry, per gate and time:
+
+* `Ne_standard_deviation` $\sigma_g$: the sample standard deviation of the raw profiles within the median
+  window. It is **zero when only one raw profile was available**; that means unknown uncertainty, not zero.
+* `deviation_percent`: the mean absolute percentage departure from the median.
+
+Millstone Hill, August 2025 product, relative standard deviation $\sigma_g/\mathrm{Ne}_g$:
+
+| Band | Median | 90th percentile | Share with σ = 0 |
+|---|---|---|---|
+| 92–150 km | 0.27 | 0.98 | 13.9 % |
+| 150–300 km | 0.15 | 0.61 | 6.4 % |
+| 300–450 km | 0.12 | 0.26 | 1.9 % |
+| 450–650 km | 0.32 | 0.75 | 4.9 % |
+
+The topside and E-region gates are therefore much less certain than the F peak region.
+
+**Uncertainty in log space,** per gate:
+
+$$u_g = \frac{1}{\ln 10}\,\frac{\max(\sigma_g,\ \rho_{\min}\mathrm{Ne}_g)}{\mathrm{Ne}_g} \quad [\mathrm{dex}].$$
+
+The floor $\rho_{\min}$ (parameter `isr.rel_sigma_floor`, 0.05) replaces zero and unrealistically
+small values. Where $\sigma_g = 0$, the gate is flagged `sigma_unknown` and given the median $u$ of its band
+in that file.
+
+**Filled gates.** The Millstone Hill product fills missing gates by copying the nearest valid gate (attribute
+`profile_completeness_policy`; 1,346 filled cells). The file has no flag for them. Copied gates are
+identified as runs of identical $(\mathrm{Ne}_g, \sigma_g, \text{deviation}_g)$ at adjacent gates within one
+profile, keeping the one gate nearest the run's valid source. They are excluded from $G^*$ (8.0c.6). The
+number excluded is recorded. If the data provider can supply an explicit fill flag, it replaces the
+heuristic. The Tromsø and Svalbard products remove profiles with two or more invalid gates, so this rarely
+applies to them.
+
+#### 8.0d.2 S7u: uncertainty-aware EDP comparison (extension of S7)
+
+For each band $B$ and $t \in \{f, a\}$, with $\Delta_g$ as in S7:
+
+| Measure | Definition |
+|---|---|
+| `chi_log` | $\big(\frac{1}{\lvert G^*_B\rvert}\sum_{g\in G^*_B}(\Delta_g/u_g)^2\big)^{1/2}$: the error in units of the ISR uncertainty; values ≲ 1 mean agreement within the measurement spread |
+| `frac_within_2u` | the fraction of gates with $\lvert\Delta_g\rvert \le 2u_g$ |
+| `rmse_log_reliable` | `rmse_log` restricted to gates with $\sigma_g/\mathrm{Ne}_g \le \rho_{\max}$ (parameter `isr.reliable_rel_sigma`, 0.3) and $\sigma_g > 0$ |
+
+These let a large `rmse_log` driven by uncertain topside or E-region gates be told apart from a real
+disagreement.
+
+#### 8.0d.3 S11: representation error at the station (profile space)
+
+**Question:** how close can the style's parameterization come to the observed profile at the station, if the
+state were chosen optimally? It puts the S7 comparison into context. Where even the best representable
+profile disagrees with the ISR, disagreement of the analysis with the ISR says little about the
+assimilation.
+
+**Definition.** For station $q$ and a matched observed profile (ISR, or ionosonde bottomside) on the valid
+gates $G^*$, let $\mathrm{Ne}_q(z;\,x)$ be the station-column profile of a single state $x$: decoded, then
+interpolated horizontally and log-linearly to the gates, as in 8.0c.6. Let $x_{\mathcal{V}}$ be the part of
+the state that affects the station column:
+
+* **local styles:** styles whose state is per vertex, recognised from the saved `param_shape`
+  $= (n_{\mathrm{coef}}, V)$; SPLINE is one, with `param_shape` [14, 629] in the 4,000 km runs. The fitted
+  part is the coefficients at the vertices $V_q$ of the station's triangle, at most
+  $3 \times n_{\mathrm{coef}}$ values (42 for the 14-knot splines);
+* **global styles:** all other `param_shape`s; all coefficients are fitted.
+
+Which existing styles are local is established from `param_shape` when the extractor is implemented.
+
+The remaining state is fixed at the prior mean $\bar x^{f,1}$. Then
+
+$$x^{\star}_q = \arg\min_{x_{\mathcal{V}}} \sum_{g \in G^*} w_g\,\big(\log_{10}\mathrm{Ne}_q(z_g;\,x) - \log_{10}\mathrm{Ne}^{\mathrm{obs}}_g\big)^2,$$
+
+$$R_q = \Big(\frac{\sum_{g\in G^*} w_g\,(\log_{10}\mathrm{Ne}_q(z_g; x^\star_q) - \log_{10}\mathrm{Ne}^{\mathrm{obs}}_g)^2}{\sum_{g\in G^*} w_g}\Big)^{1/2} \quad [\mathrm{dex}].$$
+
+Two versions are stored:
+
+* $R_q$ with $w_g = 1$, directly comparable to `rmse_log` of S7;
+* $R^{u}_q$ with $w_g = 1/u_g^2$, the uncertainty-weighted fit, reported as `chi` like S7u.
+
+Per-band values are computed from the same $x^\star_q$, restricted to $G^*_B$.
+
+* **Solver.** Levenberg–Marquardt from $\bar x^{f,1}$, using the style's own decoding.
+  * **Linear styles:** the problem is linear in Ne but not in $\log_{10}$ Ne, so LM is used for all styles.
+  * **Parameters:** iteration limit 50, relative tolerance $10^{-6}$ (`s11.*`).
+  * **Starting point:** a second start from the analysis mean $\bar x^{a,B}$ guards against local minima;
+    the smaller $R_q$ is kept.
+* **Derived quantities:**
+  * **Excess error** $E_q = \text{rmse\_log}^{a} - R_q$: the part of the analysis error not explained by
+    the representation limit.
+  * **Representability flag:** $R_q > r_{\max}$ (parameter `s11.r_max_dex`, 0.1 dex) marks
+    profiles the style cannot represent well. In Q3 and Q7 such hours are reported separately: a mismatch
+    there is a limit of the style or of the validation profile, not a failure of the assimilation.
+* **Caveats:**
+  * For non-linear transforms, the ensemble-mean profile is not necessarily itself representable. So
+    $R_q \le \text{rmse\_log}^{a}$ is expected but not guaranteed. Violations are recorded, not treated as
+    errors.
+  * The fit uses only the station column, so $R_q$ says nothing about the rest of the field.
+* **Cost:** a small fit per (hour, condition, style, station, batch), with no observation operator.
+
+#### 8.0d.4 S11b: best achievable fit to the measured TEC (observation space)
+
+**Question:** do the observations of the hour admit a consistent explanation within the style's
+parameterization, and which RO profiles cannot be fitted together with the rest? A profile that stays badly
+misfitted at the best achievable state points to a problem in that RO's data: levelling or DCB bias, a bad
+receiver arc, or an inconsistent geometry. This is the main RO-data diagnostic behind unstable runs (Q7, cause
+C2).
+
+**Definition.** For L3 key (run, hour, condition, style) with assimilated rays $J$, measured TEC $y_j$ and
+observation-error standard deviation $\sigma_j$:
+
+$$x^{\star} = \arg\min_{x} \; \Phi(x), \qquad
+  \Phi(x) = \sum_{j \in J} \rho_k\!\left(\frac{H_j \cdot D(x) - y_j}{\sigma_j}\right).$$
+
+* **No prior term.** This is the best fit the parameterization allows, not an analysis.
+* **Loss.** $\rho_k$ is the Huber loss with threshold $k$ (parameter `s11b.huber_k`, 2):
+  $\rho_k(r) = r^2/2$ for $\lvert r\rvert \le k$, $k\lvert r\rvert - k^2/2$ otherwise. A few bad profiles
+  then cannot pull the fit towards themselves and hide their own misfit. A least-squares version
+  ($k = \infty$) is also computed, for comparison with the analysis.
+* **Observation error.** $\sigma_j$ is the run's observation error: `obs_sigma_tecu` from the registry, or the
+  per-ray values if the run used `receiver_sigma_table` and saved them (Section 12). Otherwise the
+  registry value is used and the row is flagged `sigma_from_registry`.
+* **Solver.**
+  * Linear-transform styles: $D$ is affine and the problem is solved by iteratively reweighted LSQR.
+  * Other transforms: Levenberg–Marquardt with matrix-free conjugate-gradient steps.
+  * Warm start: from the analysis mean $\bar x^{a,B}$.
+  * Limits: iteration limit and tolerance as parameters `s11b.*`.
+  * The minimiser need not be unique (the null space of $H$), but the residuals at the minimum are what
+    is used.
+
+**Stored quantities**, with residuals $r^\star_j = (H_j\cdot D(x^\star) - y_j)/\sigma_j$:
+
+* **Per L3 key:**
+  * the best-fit TEC RMSE, $\big(\frac{1}{\lvert J\rvert}\sum_j (H_j\cdot D(x^\star)-y_j)^2\big)^{1/2}$
+    (TECU), overall and by tangent band (E, F, topside), RO and IGS separately;
+  * the normalised misfit $\chi^2/N = \frac{1}{\lvert J\rvert}\sum_j (r^\star_j)^2$;
+  * the ratio of the analysis TEC RMSE (S4) to the best-fit TEC RMSE. Much more than 1 means the
+    assimilation did not reach a good fit; about 1 means the misfit is in the data or the parameterization.
+* **Per RO profile $o$:**
+  * $\mathrm{RMS}^\star_o = \big(\frac{1}{\lvert J_o\rvert}\sum_{j\in J_o}(r^\star_j)^2\big)^{1/2}$ and the
+    mean $\bar r^\star_o$, which shows a bias;
+  * the robust z-score of $\mathrm{RMS}^\star_o$ among the profiles of the hour,
+    $z_o = (\mathrm{RMS}^\star_o - \mathrm{median}) / (1.4826\,\mathrm{MAD})$;
+  * the flag `ro_inconsistent` if $z_o > z_{\max}$ (parameter `s11b.z_max`, 3.5).
+* **Context of each flagged profile:** `rec_id`, `occ_type`, H5–H7, and its S10 impact at the station. These
+  separate "bad data" from "far away, little influence" and from "strong gradients the style cannot
+  represent". Gradients typically affect several neighbouring profiles; a data problem usually affects one
+  profile, or one receiver across hours.
+
+**Aggregation for Q7:**
+
+* **Recurrence:** how often each `rec_id` and each GNSS satellite (`prn_id`) is flagged across hours. A
+  receiver flagged repeatedly is a data-quality candidate.
+* **Association:** flagged profiles are compared with the large-error cases. Are hours with large EDP errors
+  those whose influential profiles (S10) are flagged?
+
+**Cost and scope.** S11b needs the observation operator $H$ (dense: rays × $KV$; about 2 GB for 10⁴ rays
+and the 4,000 km grid) and a full non-linear fit. It is the most expensive characteristic. It is therefore
+computed **on demand**: for the Q7 cases, a random control sample of equal size, and any runs selected
+explicitly (`extract --extractors s11b --select ...`). It is not computed for every row. The database
+records which rows have it.
+
 ### 8.1 Implemented
 
 | Name | Level | Content |
@@ -1178,26 +1360,332 @@ Groups A, B and C are partly specified by S2–S8 in 8.0c.
   fraction of the domain affected.
 * **G. Cost:** wall time per style, normalised by state size and number of rays.
 
-## 9. Evaluation layer
+## 9. Evaluation and analysis plan
 
-Built on the database (DuckDB or pandas queries; scripts in `Postprocessing/evaluation/`):
+Status: **draft for review** (2026-12-01). The questions in 9.1 come from the user; their detailed design
+(9.3–9.5) is a proposal for review. The decision thresholds (9.2.5) were confirmed on 2026-12-01. The
+outlier and "worse than prior" cutoffs of T2/T3 (9.2.3) are still proposals. The analyses run on the
+database only. Scripts go in `Postprocessing/evaluation/`; queries use DuckDB or pandas.
 
-1. **Paired comparisons:** the main analysis compares configurations on the same hours and the same
-   validation profiles (paired differences, for example boosted − no_boost, ROI 3,000 − 2,000 km,
-   α = 2 − α = 1.1). Results are aggregated over hours with a paired bootstrap or a sign test for
-   uncertainty. This avoids confusing configuration effects with hour-to-hour variability.
-2. **Stratification** by context (day or night, observation count, Kp, nearest-RO distance), to tell
-   "configuration X is better" apart from "configuration X was run on easier hours".
-3. **Factor screening:** where the run matrix allows it, mixed-effects or ANOVA-style decomposition of metric
-   variance into configuration factors and hour, to rank which settings matter.
-4. **Standard products:**
-   * the run-summary matrix plots from the template (`Run_Summary_Template.xlsx`), generated from the
-     database instead of hand-coded run lists;
-   * per-factor effect plots;
-   * a ranked configuration table;
-   * the per-hour PDFs on demand.
-5. **Reproducibility:** each report records the store snapshot (part-file list or compaction id) and the
-   registry versions it used.
+### 9.1 Questions
+
+| # | Question | Main comparison |
+|---|---|---|
+| Q1 | Is there an advantage in expanding the ROI from 2,000 km to 3,000 or 4,000 km radius? | same configuration, different `roi_radius_km` |
+| Q2 | How critical is diagonal boosting, and which boost settings? | `boosted` vs `no_boost` within each run; 200 vs 500 km horizontal scale across runs |
+| Q3 | Which parameterization style gives the most accurate and the most stable EDP at the centre of the ROI? | styles within a run; spline transforms across runs |
+| Q4 | Effect of the other settings: observation error (5 vs 10 TECU), IRI sampling scale, PCA retention scale, LOS fraction required | one-setting contrasts where they exist (9.3) |
+| Q5 | When does the analysis help or hurt? Dependence on data coverage, local time, geophysical conditions and site | regression or stratification of the analysis-minus-prior improvement on H- and context characteristics |
+| Q6 | Does a better fit to the assimilated TEC mean a better EDP? Are some configurations over-fitting? | relation between S2–S5 (fit) and S7–S9 (independent validation) |
+| Q7 | What causes the large EDP errors? | large-error cases vs all other rows: classification by origin (prior, analysis, validation) and tests of candidate causes, including per-RO impact attribution |
+
+Further questions are added as rows. Each must name its comparison and its primary metric (9.2).
+
+### 9.2 Common definitions
+
+#### 9.2.1 Evaluation target and reference
+
+* **Target.** The EDP at the **centre of the ROI**. For Millstone Hill- and Tromsø-centred runs the ROI centre is
+  the ISR station, so the centre EDP is validated by S7–S9 at the centre station. Other stations inside the
+  ROI (for example Svalbard in Tromsø runs) are secondary targets, analysed in the same way and reported
+  separately.
+* **Independent reference.** ISR first, ionosonde second (bottomside only). TEC fit (S2–S5) is not
+  validation (Section 6), and is used only in Q6 and as a diagnostic.
+* **Baseline.** The **prior**: the forecast of batch 1 of `no_boost`, the decoded IRI-sample ensemble mean.
+  Every configuration is also judged by its improvement over this baseline. A configuration that is
+  "better than another" but not better than the prior has not shown value.
+
+#### 9.2.2 Accuracy metrics
+
+**Primary metrics**, one per aspect, all computed from the analysis at the centre station:
+
+| Aspect | Metric | From |
+|---|---|---|
+| A1 profile | `rmse_log` over all valid ISR gates (dex) | S7 |
+| A2 F2 peak density | $\lvert$`dlogNmF2`$\rvert$ (dex) | S9 |
+| A3 F2 peak height | $\lvert$`dhmF2`$\rvert$ (km) | S9 |
+| A4 profile shape | `shape_rmse` over all valid gates | S8 |
+
+**Secondary metrics:** band-wise S7/S8 (E, F, topside), E-peak parameters (only where `e_type_match`, and
+reported with the warning that E retrievals are unreliable), ionosonde versions of A1–A3, and the forecast
+versions.
+
+**Skill relative to the prior,** for any metric $e$ (smaller is better):
+$\mathrm{SS}_e = 1 - \overline{e}_{\mathrm{analysis}} / \overline{e}_{\mathrm{prior}}$, where the overbar is
+the mean over the analysed hours. $\mathrm{SS} > 0$ means the analysis is better than the prior.
+
+#### 9.2.3 Stability metrics
+
+"Stable" is used in four measurable senses:
+
+| # | Sense | Metric |
+|---|---|---|
+| T1 | Consistent across hours | the spread of the per-hour error: the interquartile range and the 90th percentile of the primary error over hours (smaller is more stable), and the worst hour |
+| T2 | Few failures | the fraction of hours (per condition and style) with run failure or non-convergence (S6, `status`), with a missing F2 peak, or with an outlier, defined as $\lvert$`dlogNmF2`$\rvert > 0.3$ dex (factor 2) or $\lvert$`dhmF2`$\rvert > 50$ km |
+| T3 | Rarely worse than the prior | the fraction of hours in which the analysis error exceeds the prior error by more than a margin (0.05 dex for A1/A2, 10 km for A3) |
+| T4 | Insensitive to secondary settings | the change in the primary metric across settings that should not matter much (boost scale, ROI radius, observation error), measured as the spread of the configuration means for a fixed style |
+
+A style is called more stable than another if it is not worse on T1–T3 and is better on at least one, with
+the uncertainty of 9.2.4. T4 is descriptive.
+
+**Possible additions** that would sharpen "stable", to be specified as new characteristics if wanted:
+* physicality checks: negative or non-finite densities, more than one F-layer peak, unrealistic vertical
+  gradients (group F of 8.2);
+* ensemble spread vs actual error at the station: is the analysis uncertainty honest? (group D)
+
+#### 9.2.4 Pairing and uncertainty
+
+* **Pairing.** Configurations are compared on the **same hours**, and the per-hour paired difference is the
+  basic quantity, for example
+  $\Delta_h = e_h^{(B)} - e_h^{(A)}$ for configurations A and B in hour $h$. An hour enters a comparison
+  only if both configurations have a valid value for it. The number of hours used and the hours excluded
+  (with the reason) are reported.
+* **Summary of a comparison:**
+  * mean and median of $\Delta_h$;
+  * the win rate, the fraction of hours with $\Delta_h < 0$ (B better);
+  * a 95% confidence interval for the mean, by a **paired bootstrap over hours** (10,000 resamples).
+* **Bootstrap blocks.** Errors in consecutive hours are correlated: the same geophysical day, overlapping
+  data. The bootstrap therefore resamples **blocks of one UT day** (block bootstrap). With 4–5 days per
+  period this gives wide intervals. That is the honest answer for the current data volume, and the reports
+  say so.
+* **Exploratory runs.** For run groups with fewer than about 15 hours (the 27 August exploratory runs have
+  8–10), results are labelled exploratory and no "advantage" is claimed from them alone.
+* **Multiple comparisons.** Many contrasts are computed. The primary contrasts listed in 9.3 are fixed in
+  advance. Everything else is reported as exploratory, with intervals but no claims of significance.
+
+#### 9.2.5 Decision rule
+
+B has an **advantage** over A on a primary metric if:
+
+1. the 95% interval of the mean $\Delta_h$ lies below 0 (B better), and
+2. the mean improvement exceeds a practical threshold, and
+3. B is not less stable on T2 and T3 (9.2.3).
+
+Practical thresholds (confirmed 2026-12-01):
+
+| Metric | Threshold |
+|---|---|
+| A1 `rmse_log` | 0.02 dex |
+| A2 $\lvert$`dlogNmF2`$\rvert$ | 0.02 dex (about 5% in NmF2) |
+| A3 $\lvert$`dhmF2`$\rvert$ | 5 km |
+| A4 `shape_rmse` | 0.02 |
+
+If condition 1 holds but condition 2 does not, the result is "statistically detectable but practically
+equivalent". If the interval contains 0, the result is "not distinguishable with the available hours", not
+"no effect".
+
+### 9.3 Analyses per question
+
+#### Q1 — ROI radius
+
+* **Contrasts.** These are pairs of run groups identical except for `roi_radius_km`, found from the registry
+  by matching all other configuration fields. Primary contrasts:
+  * spline power-law runs (α = 1.1 and α = 2; boost scale 200 and 500 km): 2,000 vs 3,000 vs 4,000 km;
+  * PCA pow runs (`R2k…` vs `R3k…`, PCA retention 1 and 100): 2,000 vs 3,000 km;
+  * the original four-style runs (`…ROI2000kmRadius_Op3Boost` vs `…ROI3000kmRadius_Op3Boost`).
+  * Each contrast is done per style and per condition.
+* **Primary metrics:** A1–A4 at the centre station, and their skill relative to the prior.
+* **How it works.** A larger ROI changes two things: more and differently placed observations, and a larger
+  domain with possibly different grid geometry. To tell these apart:
+  1. Report the hour characteristics for each radius: H2 and H3 (counts), H4 and H4a (centre coverage
+     overall and per band), and H7 (distance of the nearest RO tangent points to the centre).
+  2. Relate the per-hour change in error between radii to the change in centre coverage and in
+     nearest-RO distance. Does a larger ROI help only when it adds observations near the centre?
+  3. Check the earlier finding that the Millstone Hill 2,000 km degradation came from `rec_id 8`
+     occultations: stratify the per-hour error by the number of profiles per receiver (H-context,
+     Section 7).
+* **Cost side.** Report the wall time (S1, `status`) and state dimension per radius, since a larger ROI
+  costs more.
+* **Reported:** the per-radius means with intervals, the paired differences 3,000−2,000 and 4,000−2,000
+  with their decisions (9.2.5), and the coverage-mediation plot.
+
+#### Q2 — Diagonal boosting
+
+* **Boost on/off.** This is the cleanest contrast in the database: `boosted` and `no_boost` share the run,
+  hour, observations and style. It is done for **every** run group and style, with A1–A4, T2 and T3.
+  * Output: a table of boost effect (paired mean difference and decision) by style × run group, showing
+    where boosting matters and where it does not.
+  * Earlier findings to confirm or revise at scale: boosting helps PCA_3D_10ex at amplitude 0.3–0.5, and
+    should not be applied to ANCHOR.
+* **Horizontal scale, 200 vs 500 km.** This compares run groups that differ only in
+  `boost_horizontal_scale_km`: the spline α = 1.1 and α = 2 runs at 2,000, 3,000 and 4,000 km, and log10 at
+  2,000 km. It uses the `boosted` condition. The `no_boost` condition of the same pairs must show no
+  difference and serves as a control.
+* **Amplitude.** All current runs use amplitude 0.3, so the amplitude effect cannot be assessed from this
+  database. It is noted as a gap.
+* **Interactions.** Is the boost effect different for different radii or styles? This is shown as
+  boost-effect means by radius × style with intervals, not tested formally given the sample size.
+
+#### Q3 — Parameterization style: accuracy and stability at the ROI centre
+
+* **Within-run comparisons.** Styles in the same run share hours and observations exactly, so they are
+  compared first within each run group:
+  * ANCHOR, PCA_1D_10ex, PCA_3D_10ex, PCA_1D_10ex_ISR;
+  * PCA_1D/3D (linear);
+  * PCA_1D/3D_pow, PCA_3D_10ex.
+* **Across runs.** Spline transforms (linear, log10, α = 1.1, α = 2) are separate run groups with otherwise
+  identical configuration, compared pairwise across runs. Identical observations are checked through
+  H2/H3/H4.
+* **Accuracy:** A1–A4 and skill relative to the prior, per condition.
+* **Stability:** T1–T3 per style, and T4 across the settings each style was run with.
+* **Ranking.** A style is ranked only against styles it was compared with on the same hours. The overall
+  summary is a set of pairwise decisions (9.2.5), not a single score, because not all styles share hours.
+* **Independence caveat.** PCA_1D_10ex_ISR uses ISR data to build its basis, so its ISR comparison is not
+  independent (Section 6). It is reported separately and compared on the ionosonde where possible.
+* **Earlier findings to confirm at scale:** PCA_3D_pow was recommended over the other PCA styles,
+  PCA_1D ≡ PCA_3D, the 10ex styles have extremes, and the linear styles produce negative densities.
+
+#### Q4 — Other settings
+
+These are one-setting contrasts from the registry: observation error (5 vs 10 TECU at 3,000 km for the
+spline runs; R2k PCA linear runs), IRI sampling scale, PCA retention scale, and LOS fraction required. Most
+have only 8–10 hours, so they are exploratory. They are reported with the same table layout as Q1, plus the
+TEC-fit metrics, since the observation error directly changes the fit.
+
+#### Q5 — When does the analysis help or hurt?
+
+The unit is a (run, hour, condition, style) row. The response is the analysis-minus-prior change in A1, A2
+and A3. Its dependence on the following is shown:
+
+* centre coverage (H4, H4a);
+* nearest-RO distance (H7);
+* number of RO profiles (H2);
+* the lowest-tangent distribution (H6);
+* local time and solar zenith angle at the station; Kp and F10.7 (Section 7);
+* site.
+
+The analysis uses binned means with intervals and, as a summary, a regression of the change on these
+variables, fitted per style group. The purpose is to identify the conditions under which the tomography adds
+value, for example "only when at least N RO profiles have tangent points within 500 km of the centre".
+
+#### Q6 — Fit versus validation
+
+For each configuration, the TEC fit improvement (S4: $\mathrm{RMSE}^a / \mathrm{RMSE}^f$, total and by
+region) is compared with the EDP improvement at the centre (A1, A2 skill). Configurations that reduce the TEC
+misfit strongly without improving, or while degrading, the EDP are flagged as over-fitting candidates. The
+same is done per hour within a configuration.
+
+#### Q7 — Causes of large EDP errors
+
+The aim is to explain the large errors, not only count them. The analysis has four steps.
+
+**Step 1: select the cases.** A case is a (run, hour, condition, style, station) with a large error of the
+analysis at the station, by any of:
+
+* an outlier of T2: $\lvert$`dlogNmF2`$\rvert > 0.3$ dex or $\lvert$`dhmF2`$\rvert > 50$ km;
+* A1 (`rmse_log`) above the 90th percentile of all analysed rows of the same station;
+* analysis worse than the prior by more than the T3 margin.
+
+Each case is recorded with the criteria it meets. The **control set** is all other rows of the same run
+groups.
+
+**Step 2: classify by origin.** The analysis error at the station is split into the prior error plus the
+change made by the analysis. With $\mathrm{Ne}^{\mathrm{prior}}$, $\mathrm{Ne}^{a}$ and
+$\mathrm{Ne}^{\mathrm{obs}}$ on the valid gates (8.0c.6):
+
+$$\underbrace{\mathrm{Ne}^{a} - \mathrm{Ne}^{\mathrm{obs}}}_{\text{analysis error}}
+ = \underbrace{\mathrm{Ne}^{\mathrm{prior}} - \mathrm{Ne}^{\mathrm{obs}}}_{\text{prior error}}
+ + \underbrace{\mathrm{Ne}^{a} - \mathrm{Ne}^{\mathrm{prior}}}_{\text{analysis increment}} .$$
+
+Each case gets one class:
+
+| Class | Rule (on A1, in log space; margins as T3) | Meaning |
+|---|---|---|
+| P — prior-inherited | prior error large, and the analysis changed the station profile little (A1 of analysis within the T3 margin of the prior) | the data did not correct a bad prior |
+| A — analysis-induced | analysis error exceeds prior error by more than the T3 margin | the assimilation made the profile worse |
+| U — under-corrected | the analysis moved towards the observation but not enough (the error is reduced, but by less than half) | correction in the right direction, too weak |
+| V — validation-side | the ISR profile is suspect: time offset near the ±30 min limit, few valid gates, or ISR and ionosonde disagreeing on the bottomside by more than 0.15 dex (when both exist) | the "error" may be in the reference |
+
+V is checked first; a case can be V and one of P, A or U.
+
+**Step 3: test candidate causes.** Each cause is tested with characteristics that already exist or are
+proposed below:
+
+| # | Candidate cause | Expected class | Evidence (characteristics) |
+|---|---|---|---|
+| C1 | Few or no observations near the centre | P, U | H2, H4/H4a (centre coverage), H7 (nearest tangent distance), H6 (whether profiles reach the F region near the centre) |
+| C2 | One or a few RO profiles with bad TEC (levelling/DCB bias, a bad receiver such as `rec_id 8`) | A | S10 impact attribution (below): RO profiles with large impact pushing away from the ISR; their S4 per-profile TEC residuals; `rec_id`, `occ_type` |
+| C3 | Horizontal gradients or distant RO profiles with large influence | A | S10 for profiles with large H7 distance; H5 (path fraction inside the ROI) of the influential profiles |
+| C4 | Ensemble spread at the station unsuited: too small means no correction possible, too large means over-correction | P, U or A | S12 spread vs error (below) |
+| C5 | Diagonal boost artefacts | A (boosted only) | same case absent or smaller in `no_boost`; boost horizontal scale |
+| C6 | Algorithmic problems: non-convergence, non-finite linearisation, known code bugs | A | S6; H1 code version and `has_<change>` flags, for example runs before the IRI2020 NaN-propagation fix `c20856e` |
+| C7 | The style cannot represent the true profile | P, U | S11 representation error (below); the error stays even with good coverage |
+| C8 | Validation problems | V | ISR time offset, valid gate count, ISR–ionosonde bottomside disagreement |
+| C9 | Region-specific failure (E region or topside) | any | band-wise S7/S8: the error concentrated in one band |
+
+**Step 4: aggregate and review.**
+
+1. **Triage table:** one row per case, with its class, the causes whose evidence is present, and the key
+   values. The rules for "evidence present" are thresholds on the characteristics above, set after looking
+   at the control distribution: for example "the centre coverage is below the control's 10th percentile".
+2. **Case–control comparison:** for each characteristic, its distribution in the cases versus the controls
+   (medians, rank test), per configuration group. This shows which causes are systematic, not anecdotal.
+3. **Frequency of causes per configuration,** linking Q7 to Q1–Q3. For example: is the 2,000 km
+   disadvantage at Millstone Hill mostly C1 or mostly C2?
+4. **Manual review** of the largest cases with the per-hour PDFs (profiles plus impact-vector plots).
+5. **Confirmation experiments.** Where the evidence points to specific RO profiles (C2, C3), the hour is
+   re-run without them (leave-out experiment). This needs new assimilation runs and is outside the database;
+   Q7 produces the list of proposed re-runs.
+
+**Proposed new characteristics needed by Q7** (definitions to be completed with the user, Section 8.0d):
+
+* **S10 impact attribution.** Per RO profile $\ell$ and batch: the impact vector $I_\ell(h_k)$ at the
+  station from `impact_vectors/<station>/batchNNNN_data.nc`. This is saved by runs since 2026-11-05
+  (`8619627`) and is approximate: a `centering="mean"` diagnostic pass. From it, per profile:
+  * the total $\sum_k \lvert I_\ell(h_k) \rvert$;
+  * the projection onto the correction needed, $d(h_k) = \mathrm{Ne}^{\mathrm{obs}}(h_k) - \mathrm{Ne}^{f}(h_k)$,
+    and the cosine of the angle between them (`rank_by_isr_alignment`). Positive means the profile pushed
+    towards the ISR.
+
+  Per L3 key:
+  * the number of profiles pushing away from the ISR;
+  * the share of the total absolute impact taken by the top profile and by the top 3;
+  * the closure residual $\lVert \sum_\ell I_\ell - (\mathrm{Ne}^{a} - \mathrm{Ne}^{f}) \rVert / \lVert \mathrm{Ne}^{a} - \mathrm{Ne}^{f} \rVert$,
+    which shows how far the approximate decomposition can be trusted.
+
+  Earlier runs lack the data files; S10 is unavailable for them.
+* **S11 representation error** (8.0d.3): the best achievable profile error at the station. It puts the ISR
+  comparison into context (cause C7).
+* **S11b best achievable TEC fit** (8.0d.4): per-RO misfit at the best fit of the measured TEC. This is the
+  RO-data diagnostic for cause C2.
+* **S12 spread–error consistency.** At the station, the ensemble standard deviation of
+  $\log_{10}\mathrm{Ne}$ (forecast and analysis) compared with the actual error. The ratio of the mean
+  error to the mean spread per band is about 1 for a well-calibrated ensemble.
+* **ISR–ionosonde consistency** (an L2, station-hour characteristic): `rmse_log` between the ISR and
+  ionosonde bottomside profiles, matched in time. It is used for class V.
+
+### 9.4 Standard products
+
+Each analysis run produces, from the database:
+
+1. **Contrast tables** (CSV and formatted): per contrast, the metric, n hours, mean and median $\Delta$,
+   95% interval, win rate, and decision.
+2. **Forest plots** of paired differences with intervals, one panel per question.
+3. **Run-summary matrix plots** in the layout of `Run_Summary_Template.xlsx`, coloured by any metric or
+   skill, generated from the database instead of the current hand-coded run list.
+4. **Per-hour detail:** the profile-comparison PDFs (as made so far) for the hours that drive a result, such
+   as outliers, the largest wins and the largest losses.
+5. **A written summary** per question, with the decision and its caveats (sample size, exploratory status,
+   independence).
+
+All products record the database snapshot, the parameter set and the registry version they were made from
+(Section 4.5).
+
+### 9.5 Analysis order
+
+1. **Data checks:** coverage report, registry check, and `n_ro_profiles` consistency for runs compared
+   across folders.
+2. **Q2 boost on/off:** cleanest pairing; it also decides which condition the other questions focus on.
+3. **Q3 within-run style comparisons.**
+4. **Q1 ROI radius**, including the coverage analysis.
+5. **Q3 across-run spline comparisons, and Q2 boost scale.**
+6. **Q5 and Q6.**
+7. **Q7 large-error diagnosis.** The case selection can start with step 2. The cause tests need S10–S12
+   once specified.
+8. **Q4 exploratory contrasts.**
+
+Steps 2–3 need only the core characteristics (S7–S9, status, S6). They can start as soon as the first
+staging batches are in the database.
 
 ## 10. Verification of the tool
 
