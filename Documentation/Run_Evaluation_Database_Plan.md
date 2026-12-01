@@ -307,6 +307,10 @@ Parameters defined so far (defaults confirmed 2026-12-01):
 | `h6.tangent_thresholds_km` | 100, 150, 200, 300 | H6 hour summary | No (per-RO table) |
 | `h7.distance_thresholds_km` | 250, 500, 1000 | H7 hour summary | No (per-RO table) |
 | `summary.percentiles` | 10, 50, 90 | all hour summaries | No |
+| `rank.thresholds` ($\tilde\tau$) | 1 | H9–H9b | No (spectrum stored) |
+| `rank.center_radii_km` ($R_c$) | 250, 500, 1000 | H9a, H9b | Yes |
+| `rank.spectrum_rel_floor` | $10^{-7}$ | H9–H9b (stored spectrum) | Yes |
+| `obs_sigma_tecu` (registry, not a parameter) | per run | H9–H9b | No while $\sigma$ is one constant per run (8.0b.14) |
 | `tec.rel_floor_tecu` ($y_{\min}$) | 1 TECU | S5 | No (per-ray Tier R product) |
 | `edp.isr_max_dt_min` ($\Delta t_{\max}$) | 30 min (window $\pm 30$ min) | S7, S8 | No (Tier R station profiles) |
 | `edp.iono_bottomside_only` | true | S7, S8 | No |
@@ -708,6 +712,9 @@ These do not depend on style or condition. The ray geometry and the accepted obs
 | H5 | `roi_path_fraction` | per TEC ray: fraction of the ray path below the limiting altitude that lies inside the ROI; per-RO and hour summaries (8.0b.8) | ray geometry of `accepted_ro_observations.nc` and `*_igs_observations.nc`; ROI attributes | specified |
 | H6 | `lowest_tangent_alt_km` | per RO profile: lowest tangent altitude of its assimilated rays; hour summaries (8.0b.9) | `tangent_alt_km` and ray geometry of `accepted_ro_observations.nc` | specified |
 | H7 | `tangent_distance_km` | per RO profile and reference point (ROI centre, each validation station in the ROI): closest great-circle distance of its tangent points; hour summaries (8.0b.10) | ray geometry of `accepted_ro_observations.nc`; `validation.yaml` | specified |
+| H9 | `rank_ro`, `rank_all`, `dfs_ro`, `dfs_all` | effective rank and degrees of freedom for signal of the observation operator scaled by observation error and prior spread, over the whole grid (8.0b.11) | as H4, plus the IRI samples of `edp_samples.nc` and `obs_sigma_tecu` (registry) | specified |
+| H9a | `rank_center<R>_ro`, `dfs_center<R>_all`, … | H9 restricted to the grid columns within $R$ = 250, 500, 1,000 km of the ROI centre (8.0b.12) | as H9 | specified |
+| H9b | as H9a, one row per station and radius | H9a around each validation station inside the ROI (8.0b.13) | as H9 plus `validation.yaml` | specified |
 
 **IGS (ground) TEC.** IGS observations are included wherever they were assimilated. The assimilation writes
 their geometry to `<label>_igs_observations.nc` when `obs_sources` is `IGS` or `both`
@@ -1004,6 +1011,146 @@ Example hour (4,000 km, 27 Aug 14 UT): $D_o(c)$ ranges from 61 to 3,651 km, with
 
 **Cost.** H5–H7 need only the saved ray geometry, with no observation operator and no ensembles. They take
 seconds per hour and are available for every run that kept `accepted_ro_observations.nc`.
+
+#### 8.0b.11 H9: effective rank of the noise-scaled observation operator
+
+H4 tells whether grid entries are touched by rays. H9 measures how many independent density patterns the
+hour's observations determine better than the prior does, taking the observation error into account
+(definition agreed 2026-12-01: noise-scaled operator, option (b)).
+
+**Scaled operator.** For an observation set $J$ (8.0b.1), stack the rows $H_j$, $j \in J$, into
+$H^J \in \mathbb{R}^{n_J \times KV}$ and define
+
+$$\tilde H^J = R_J^{-1/2}\, H^J\, S, \qquad R_J = \mathrm{diag}(\sigma_j^2)_{j\in J}, \qquad S = \mathrm{diag}(\sigma^{\mathrm{prior}}_s)_{s=1..KV}.$$
+
+* $\sigma_j$ (TECU) is the observation-error standard deviation the run used for observation $j$. In all
+  runs so far it is one constant for every observation, `obs_sigma` = `obs_sigma_tecu` of the registry
+  (5 or 10 TECU; Section 5). The code also allows a per-observation table (`sigma_for_entry`); a run using
+  it supplies $\sigma_j$ from that table.
+* $\sigma^{\mathrm{prior}}_s$ (m$^{-3}$) is the standard deviation, over the ensemble members, of the
+  density at grid entry $s$ in the hour's unboosted IRI ensemble (the samples of `edp_samples.nc`;
+  sample standard deviation with $n-1$). Entries with $\sigma^{\mathrm{prior}}_s = 0$ contribute nothing.
+* $\tilde H^J$ is dimensionless.
+
+**Why this scaling.** Write the state as $x = x_b + S z$, so each component of $z$ has unit prior variance,
+and the normalised innovation as $\tilde y = R_J^{-1/2}(y - H^J x_b) = \tilde H^J z + \tilde\varepsilon$,
+where $\tilde\varepsilon$ has unit variance per observation. Let $\tilde H^J = U \tilde\Sigma V^{\mathsf T}$
+be the singular value decomposition, with singular values $\tilde s_1 \ge \tilde s_2 \ge \dots \ge \tilde s_p \ge 0$,
+$p = \min(n_J, KV)$. A perturbation of one prior standard deviation along the pattern $v_i$ (in $z$) changes
+the normalised observations by $\tilde s_i$ along $u_i$, while the noise along $u_i$ has unit standard
+deviation. So $\tilde s_i$ is the signal-to-noise ratio of pattern $i$. In a linear Gaussian analysis with
+prior covariance $S^2$, the posterior variance along $v_i$ is $1/(1+\tilde s_i^2)$ of its prior variance.
+
+**Definitions.**
+
+$$r^J(\tilde\tau) = \#\{\, i : \tilde s_i \ge \tilde\tau \,\} \qquad \text{(effective rank)},$$
+
+$$\mathrm{DFS}^J = \sum_{i=1}^{p} \frac{\tilde s_i^2}{1+\tilde s_i^2} = \mathrm{tr}\!\left[\tilde H^{J\mathsf T}\big(\tilde H^J \tilde H^{J\mathsf T} + I\big)^{-1}\tilde H^J\right] \qquad \text{(degrees of freedom for signal)}.$$
+
+* **Threshold.** $\tilde\tau = 1$ by default: a pattern counts when the observations at least halve its
+  prior variance, i.e. its signal equals or exceeds the observation noise. This is how the observation
+  error sets the threshold; there is no ratio to the leading singular value. Further thresholds can be
+  listed (`rank.thresholds`) and are cheap, because the spectrum is stored.
+* **DFS** is a smooth version of the same count. Each pattern contributes between 0 and 1, and 1/2 at
+  $\tilde s_i = 1$. It does not depend on a threshold.
+* Reported as `rank_ro`, `rank_all`, `dfs_ro`, `dfs_all`, plus $\tilde s_1$ (`sv1_ro`, `sv1_all`), the
+  number of nonzero rows and the number of columns.
+
+**Properties and caveats** (to be kept in mind when interpreting H9):
+
+* **Diagonal prior.** $S$ keeps only each entry's own prior spread and ignores the correlations of the IRI
+  ensemble and the restriction to a style's parameter space. H9 therefore measures what the observation
+  geometry and noise can determine on the model grid. It does not measure what a particular style can
+  absorb, which would be a style-level (L3) quantity and is not requested.
+* **Unboosted prior; same for both conditions.** The diagonal boost adds spread to the ensemble (30 % of
+  each point's own standard deviation at amplitude 0.3, smoothed). Under the boosted spread, $\tilde s_i$
+  would be larger and the ranks at least as large. H9 uses the unboosted ensemble so that it stays an hour
+  characteristic shared by `boosted` and `no_boost`, like H4. A boosted variant is a possible extension.
+* **Observation error.** $\tilde s_i \propto 1/\sigma$. A 10 TECU run has half the signal-to-noise ratio of a
+  5 TECU run with the same rays, so its ranks are lower by construction. Comparisons across $\sigma$ are
+  meaningful in this sense ("what the run could determine"), and should be labelled as such.
+* **Grid.** The count depends on the grid, since a finer grid has more entries. Runs are compared on the same
+  grid spacing; the grid spacing is recorded (`grid_dlat_deg`) and a comparison across different spacings is
+  flagged.
+* **Batches.** $J$ contains all rays of the hour, over all batches, as for H4. H9 describes the information
+  content of the hour's data jointly, not of one sequential batch.
+* **Bounds.** $r^J \le \min(n_J,\ \#\{s : \sigma^{\mathrm{prior}}_s > 0\})$, $\mathrm{DFS}^J \le p$, and
+  $J_{\mathrm{RO}} \subseteq J_{\mathrm{all}}$ implies $r^{\mathrm{all}} \ge r^{\mathrm{RO}}$ and
+  $\mathrm{DFS}^{\mathrm{all}} \ge \mathrm{DFS}^{\mathrm{RO}}$ (adding rows cannot decrease singular values).
+
+#### 8.0b.12 H9a: effective rank for the centre region
+
+For a region radius $R_c$, the centre region is the vertical cylinder of radius $R_c$ around the ROI centre
+$c$, over all model levels. Its grid entries are
+
+$$A(c, R_c) = \{\, s(k,v) : d(c, p_v) \le R_c,\ k = 1..K \,\},$$
+
+where $p_v$ is the horizontal location of vertex $v$. $\tilde H^J_{A}$ keeps the columns of $\tilde H^J$ in
+$A$ (the rows of rays that miss the region become zero and do not matter), and
+
+$$r^J_A(\tilde\tau) = \#\{\, i : \tilde s_i(\tilde H^J_A) \ge \tilde\tau \,\}, \qquad \mathrm{DFS}^J_A = \sum_i \frac{\tilde s_i(\tilde H^J_A)^2}{1+\tilde s_i(\tilde H^J_A)^2}.$$
+
+* **Radii:** $R_c \in \{250, 500, 1000\}$ km (`rank.center_radii_km`, agreed 2026-12-01). Columns are
+  named `rank_center<R_c>_ro`, `dfs_center<R_c>_all`, and so on.
+* **Comparable across ROI sizes.** The region is the same for the 2,000, 3,000 and 4,000 km runs, so H9a
+  bears directly on Q1 (Section 9): does a larger ROI add information about the centre?
+* **Interpretation.** Removing columns treats the density outside the region as known. H9a is therefore the
+  information the rays carry about the region alone, not counting the confusion with density variations
+  outside it. It is an upper bound on what the analysis can learn about the region. Removing columns
+  cannot increase singular values, so $r^J_A \le r^J$ and $\mathrm{DFS}^J_A \le \mathrm{DFS}^J$.
+* **Small regions.** The mesh spacing is about 2.5° (about 280 km; checked per run in M3). A 250 km region
+  then contains only one or a few vertices, so $r^J_{A}(c, 250) \le K\,|V_A|$ is essentially a
+  single-column measure. The number of vertices $|V_A|$ and of columns $|A|$ is recorded with each value.
+  If $A$ is empty, the value is missing with a message.
+* **Region beyond the ROI.** If $R_c$ exceeds the ROI radius (not the case for the radii above and current
+  runs), $A$ is cut by the mesh boundary. The fraction of the cylinder's area covered by the mesh is
+  recorded.
+
+#### 8.0b.13 H9b: effective rank around each validation station
+
+As H9a, with $c$ replaced by the location $p_q$ of each validation station $q$ in `validation.yaml` whose
+distance from $c$ is at most the ROI radius (the station set of H4b and H7), and for each $R_c$ in
+`rank.center_radii_km`. Output: one row per (hour, station, $R_c$, $J$). For a station-centred run, the value
+for that station equals H9a, which serves as a consistency check. For a Tromsø-centred run, Svalbard is a
+second station.
+
+#### 8.0b.14 Implementation notes (H9–H9b)
+
+* **Operator.** $H$ is the cached operator of 8.0b.6. $\sigma^{\mathrm{prior}}$ is computed once per hour
+  from the samples in `edp_samples.nc`. M3 confirms that this file holds the unboosted ensemble (the hourly
+  driver writes one base EDP per hour; the boost is applied afterwards, at ensemble construction).
+* **Spectrum without $\sigma$.** When $\sigma_j$ is one constant $\sigma$ (all runs so far),
+  $\tilde s_i = \hat s_i/\sigma$, where $\hat s_i$ are the singular values of $H^J S$ (TECU). The extractor
+  stores $\hat s_i$, so the ranks and DFS for any $\sigma$ follow without recomputation. A correction of
+  `obs_sigma_tecu` in the registry, or a new threshold, then needs no staging. For a run with
+  per-observation $\sigma_j$, $\tilde s_i$ is stored directly and marked `scaled=per_observation`.
+* **Computation.** Singular values come from the eigenvalues of the smaller Gram matrix: $GG^{\mathsf T}$
+  ($n_J \times n_J$) or $G^{\mathsf T}G$ (columns × columns), with $G = H^J S$ or $H^J_A S_A$, formed from
+  the sparse operator, in float64, with `numpy.linalg.eigvalsh`; $\hat s_i = \sqrt{\max(\lambda_i, 0)}$.
+  Eigenvalues are accurate to about $10^{-16}\lambda_1$, so singular values below about
+  $10^{-7}\hat s_1$ are not resolved. The extractor stores only $\hat s_i \ge 10^{-7}\hat s_1$
+  (`rank.spectrum_rel_floor`) and the count of the rest. This is far below any threshold of interest:
+  with $\sigma = 5$ TECU, $\tilde s_i \ge 1$ means $\hat s_i \ge 5$ TECU.
+* **Cost.** For the 4,000 km example hour, $n_{\mathrm{RO}} = 10{,}699$. The dense Gram matrix is about
+  0.9 GB, and the eigenvalues take about 1–2 minutes. The region matrices are smaller (about 40 vertices,
+  times $K$ levels, at 1,000 km). With RO and RO+IGS and up to three stations, about 20 spectra per hour.
+  When no IGS rays were assimilated, the `_all` values are copied from `_ro`, not recomputed.
+* **Storage.**
+  * L2 table `hour_rank`: one row per (run_label, hour, region, $R_c$, $J$), where region is `roi`, `center`
+    or a station id. Columns: $n_J$, the number of nonzero rows, $|A|$, $|V_A|$, $\sigma$ used, $\hat s_1$,
+    $r(\tilde\tau)$ for each threshold, and DFS.
+  * L2 detail table `hour_spectrum`: the same key, with the stored $\hat s_i$ as a float32 list. About
+    30,000 values per hour, i.e. about 0.6 GB for 5,000 run hours.
+  * The hour columns inherited by L3 rows are `rank_*` and `dfs_*` for the ROI and the centre region at
+    each $R_c$; station values are joined on the station of the comparison.
+* **Verification.**
+  * Synthetic operators with known singular values: diagonal and orthogonally rotated, with exact ranks.
+  * Scaling: doubling $\sigma$ halves every $\tilde s_i$; the ranks recomputed from the stored $\hat s$
+    equal a direct computation.
+  * Bounds: $r_A \le r$, $\mathrm{DFS}_A \le \mathrm{DFS}$, $r^{\mathrm{all}} \ge r^{\mathrm{RO}}$.
+  * For a station-centred run, H9b equals H9a for that station.
+  * On the example hour, the leading 50 singular values agree with `scipy.sparse.linalg.svds` to $10^{-6}$
+    relative.
 
 ### 8.0c L3 (hour × condition × style) characteristics — requested
 
@@ -1884,9 +2031,11 @@ equivalent". If the interval contains 0, the result is "not distinguishable with
 * **How it works.** A larger ROI changes two things: more and differently placed observations, and a larger
   domain with possibly different grid geometry. To tell these apart:
   1. Report the hour characteristics for each radius: H2 and H3 (counts), H4 and H4a (centre coverage
-     overall and per band), and H7 (distance of the nearest RO tangent points to the centre).
-  2. Relate the per-hour change in error between radii to the change in centre coverage and in
-     nearest-RO distance. Does a larger ROI help only when it adds observations near the centre?
+     overall and per band), H7 (distance of the nearest RO tangent points to the centre), and H9a
+     (effective rank and DFS of the centre region at 250, 500 and 1,000 km, the same region for every
+     radius).
+  2. Relate the per-hour change in error between radii to the change in centre coverage, in centre-region
+     rank and DFS, and in nearest-RO distance. Does a larger ROI help only when it adds observations near the centre?
   3. Check the earlier finding that the Millstone Hill 2,000 km degradation came from `rec_id 8`
      occultations: stratify the per-hour error by the number of profiles per receiver (H-context,
      Section 7).
@@ -1987,7 +2136,7 @@ $$\underbrace{\mathrm{Ne}^{a} - \mathrm{Ne}^{\mathrm{ref}}}_{\text{analysis erro
 
 | # | Candidate cause | Characteristics to relate to the errors and increments |
 |---|---|---|
-| C1 | Few or no observations near the centre | H2, H4/H4a (centre coverage), H7 (nearest tangent distance), H6 (whether profiles reach the F region near the centre) |
+| C1 | Few or no observations near the centre | H2, H4/H4a (centre coverage), H9a/H9b (centre- and station-region rank and DFS), H7 (nearest tangent distance), H6 (whether profiles reach the F region near the centre) |
 | C2 | One or a few RO profiles with bad TEC (levelling/DCB bias, a bad receiver such as `rec_id 8`) | S11b per-profile misfit flags; S10 impact of flagged profiles at the station; receiver mix of the hour (`rec_id`, `occ_type`) |
 | C3 | Horizontal gradients or distant RO profiles with large influence | S10 for profiles with large H7 distance; H5 (path fraction inside the ROI) of the influential profiles |
 | C4 | Ensemble spread at the station unsuited | S12 spread vs error |
@@ -2263,7 +2412,8 @@ Postprocessing/evaluation/   analysis layer of Section 9 (built last)
 
   They are added to `Documentation/requirements.txt` and must be installed on the server.
 * **Memory.** The observation operator for a 4,000 km hour is about 2 GB as a dense float32 matrix, but it is
-  mostly zeros. It is converted once per hour to a sparse matrix, which is enough for coverage (H4), TEC
+  mostly zeros. It is converted once per hour to a sparse matrix, which is enough for coverage (H4), the Gram
+  matrices of H9 (about 0.9 GB dense for 10,700 rays), TEC
   predictions (S2–S5) and S11b. With decoded ensembles of about 200 MB per style, 3–4 hours can be processed
   in parallel on a 16 GB machine.
 
@@ -2276,7 +2426,7 @@ Each milestone lists what is built, how it is tested, and the acceptance check o
 | **M0 Foundations** | Parquet store with lock and compaction; configuration stored in the database (parameters, logs, `params` commands); CLI skeleton with `init`, `plan`, `extract`, `report`, `table`; the existing `status` and `peaks` moved over; import of the existing CSV results | Unit tests: append, latest-row-wins, interruption and resume, lock, parameter change making rows stale. Acceptance: re-extracting 2 staged hours reproduces the current `status`/`peaks` values exactly; a second run does nothing; a parameter change re-extracts exactly the dependent rows. |
 | **M1 Runs and registry** | `inventory`; registry import, `validate` against run metadata, `registry check` sheet for coworkers; effective configuration per (run, condition) | Acceptance: inventory of the Drive runs; check sheet listing the 10 TECU and 3,000/4,000 km spline runs as unregistered, and the known TODO values; boost settings null for `no_boost`. **The sheet goes to the coworkers at this point**, so registry completion runs in parallel with M2–M6. |
 | **M2 Validation data** | `validation.yaml` import and hashing; ISR and ionosonde loaders; filled-gate detection; uncertainty $u_g$; calibration factor and H8 | Unit tests on synthetic profiles with known fills. Acceptance on the Millstone Hill file: about 1,346 filled cells detected; relative-σ table of 8.0d.1 reproduced; $c_h$ series and its spread reported, so the "stable calibration" assumption is checked on real data at this stage. |
-| **M3 Hour-level characteristics** | H1 code version (file times, `server` branch history, fingerprints); H2–H3; H4–H4c coverage; H5–H7 ray geometry; context of Section 7 | Unit tests: coverage on a small synthetic mesh with known rays, including centre on a vertex, on an edge and inside a triangle; band recombination. Acceptance on 4,000 km, 27 Aug 14 UT: 65 profiles / 10,699 rays; tangent altitudes within $3\times10^{-5}$ km of the saved ones; 47 rays below 0.65; the code commits quoted in Section 5.1 (`4bde5b5`, `d67eb86`) reproduced. |
+| **M3 Hour-level characteristics** | H1 code version (file times, `server` branch history, fingerprints); H2–H3; H4–H4c coverage; H5–H7 ray geometry; H9–H9b effective rank and DFS (spectra stored); context of Section 7 | Unit tests: coverage on a small synthetic mesh with known rays, including centre on a vertex, on an edge and inside a triangle; band recombination; H9 on synthetic operators with known singular values, $\sigma$ scaling, and the bounds of 8.0b.14. Acceptance on 4,000 km, 27 Aug 14 UT: 65 profiles / 10,699 rays; tangent altitudes within $3\times10^{-5}$ km of the saved ones; 47 rays below 0.65; the code commits quoted in Section 5.1 (`4bde5b5`, `d67eb86`) reproduced; `edp_samples.nc` confirmed unboosted; leading singular values agree with `svds`; H9/H9a reported for the 2,000, 3,000 and 4,000 km runs at that hour. |
 | **M4 Intermediate products and archiving support** | Tier R from raw outputs and from npz; `<hour>/postproc/` with manifest; database mirror; `verify-postproc`; "to archive" list; `verify-archive`, `mark-archived` | Acceptance: where both exist (one batch per hour), raw and npz products agree, and match the run's `dual_isr_errors.csv` to rounding (the npz QC already showed ~1e-12); manifest checksums verified after a copy; a modified file is detected. |
 | **M5 Core style-level characteristics** | S1; S6 from saved values or the plot reader; S2–S5; S7, S7u, S8; S9 peaks version 2 | Unit tests: peak rules on synthetic profiles (clear E layer, no layer giving `max_in_range`, edge maximum giving missing F2); relative TEC floor; shape normalisation. Acceptance: S9 forecast/analysis F2 values equal `tabulate_nmf2_hmf2.py` where the definitions agree; S7 analysis errors reproduce `pooled_rmse.csv`; the plot reader agrees with saved convergence once Phase 7 runs exist. |
 | **M6 Diagnostic characteristics** | S10 impact attribution; S12; S13; S11; S11b (on demand) | Unit tests: S10 closure exact for a decomposition that adds up; S11b on a synthetic hour with one RO profile given a 5 TECU bias — that profile must be the one flagged; S13 on a field with planted negative and wavy columns. Acceptance: S10 on real hours with `closure` reported; S11 ≤ A1 in most rows; S13 matches the earlier `field_stats` where the definitions coincide. |
