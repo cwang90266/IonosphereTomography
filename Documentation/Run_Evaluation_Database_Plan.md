@@ -2124,6 +2124,9 @@ staging batches are in the database.
 Phase 4 is the only phase that needs bulk staging. Placing it after Tier R exists means the archive is
 staged once for the reductions, instead of once per new metric.
 
+The software milestones that implement these phases (M0–M8), with their tests and acceptance checks, are in
+Section 14. Phase 1 corresponds to M0; phases 2–3 to M3–M5; phase 5 to M5–M6; phase 6 to M8.
+
 ## 12. Intermediate results to save in future runs
 
 All runs so far assimilated every RO and IGS observation, and some quantities can only be recomputed after the
@@ -2184,3 +2187,153 @@ Decided (2026-12-01):
   (Section 4.6.4, 4.6.6).
 
 Open: none at present. New questions are added here as they come up.
+
+## 14. Implementation plan
+
+Status: **draft for review** (2026-12-01). Section 11 lists the operational phases (what is done with the
+data, and when). This section describes how the software is built: package structure, the order of
+construction, tests and acceptance criteria for each step, and how the work is reviewed.
+
+### 14.1 Principles
+
+1. **Build on what exists.** The extractor framework (`Postprocessing/feature_table/`, about 650 lines) and
+   existing package code are reused rather than re-implemented:
+   * observation operator: `EDPSamples.get_observation_operator`;
+   * decoding: `GenericObservationOperator.decode`;
+   * ISR matching: `isr_comparison`;
+   * peak retrieval: `retrieve_peak`;
+   * impact-vector loading: `impact_vectors.load_impact_vectors`;
+   * the npz extracts: `extract_run_diagnostics.py`.
+
+   Using the same code as the assimilation keeps the definitions identical to what the runs computed.
+2. **One characteristic, one extractor module**, with the declarations of Section 4 (level, tier, inputs,
+   parameters, version). A characteristic can then be added, corrected or re-run without touching the
+   others.
+3. **Every extractor is tested before it is used on real data:**
+   * a unit test on a small synthetic case with a known answer;
+   * an acceptance check on real data against an independent value, for example the run's own CSV
+     outputs, the earlier tables, or the numbers quoted in this plan.
+4. **Small, reviewable steps.** Each milestone (14.3) ends with:
+   * the code on `chunming_dev`;
+   * passing tests;
+   * a short demonstration on real hours.
+
+   The user reviews it before the next milestone starts, and merges into `develop` when satisfied.
+5. **Nothing irreversible is automated.** The tool never deletes or moves run folders. Staging and archiving
+   stay manual (Section 4.6).
+
+### 14.2 Package structure
+
+The scope has outgrown the name "feature table". The package becomes
+`Postprocessing/run_evaluation/`. Its first milestone takes over `feature_table`, which is then removed. The
+CSV results produced so far are imported once.
+
+```
+Postprocessing/run_evaluation/
+  cli.py                 command line: init, params, registry, validation, inventory, plan, extract, report,
+                         table, verify-postproc, verify-archive, mark-archived, backup, compact
+  store/
+    parquet_store.py     part-file writer, latest-row reader, lock file, compact
+    config_store.py      hashed snapshots of parameters, registry, validation list; current pointers; logs
+  config/
+    params.py            parameter schema: names, defaults, units, which extractors depend on each
+    registry.py          load, validate, `check` sheet, effective configuration per (run, condition)
+    validation.py        validation.yaml, content hashes, site attributes (calibration, NmF2 reference)
+  context.py             HourContext: finds inputs, loads lazily, caches per hour (observation operator,
+                         decoded ensembles, station profiles, references)
+  references/            ISR and ionosonde loading, filled-gate detection, uncertainty u_g,
+                         calibration factor, time matching
+  geometry/              coverage (H4), ray geometry (H5–H7), tangent points, operator in sparse form
+  reductions/            Tier R products: computed from saved products, npz or raw outputs; written to
+                         <hour>/postproc/ and mirrored to the store; manifest and checksums
+  extractors/            one module per characteristic:
+    L2:  code_version (H1), counts (H2, H3), coverage (H4–H4c), ray_geometry (H5–H7),
+         references (H8), context (Section 7)
+    L3:  status (S1), convergence (S6; saved values or plot reader), tec_residuals (S2–S5),
+         edp (S7, S7u, S8), peaks (S9), impact (S10), representation (S11), tec_best_fit (S11b),
+         spread_error (S12), physicality (S13)
+  tests/                 unit tests with synthetic cases; acceptance tests marked to run on real data
+Postprocessing/evaluation/   analysis layer of Section 9 (built last)
+```
+
+* **Dependencies to add:**
+  * `pyarrow`, for Parquet; it is not in the local Anaconda environment today;
+  * `duckdb`;
+  * `openpyxl`, for the coworkers' registry sheet and Excel exports.
+
+  They are added to `Documentation/requirements.txt` and must be installed on the server.
+* **Memory.** The observation operator for a 4,000 km hour is about 2 GB as a dense float32 matrix, but it is
+  mostly zeros. It is converted once per hour to a sparse matrix, which is enough for coverage (H4), TEC
+  predictions (S2–S5) and S11b. With decoded ensembles of about 200 MB per style, 3–4 hours can be processed
+  in parallel on a 16 GB machine.
+
+### 14.3 Milestones
+
+Each milestone lists what is built, how it is tested, and the acceptance check on real data.
+
+| # | Content | Tests and acceptance |
+|---|---|---|
+| **M0 Foundations** | Parquet store with lock and compaction; configuration stored in the database (parameters, logs, `params` commands); CLI skeleton with `init`, `plan`, `extract`, `report`, `table`; the existing `status` and `peaks` moved over; import of the existing CSV results | Unit tests: append, latest-row-wins, interruption and resume, lock, parameter change making rows stale. Acceptance: re-extracting 2 staged hours reproduces the current `status`/`peaks` values exactly; a second run does nothing; a parameter change re-extracts exactly the dependent rows. |
+| **M1 Runs and registry** | `inventory`; registry import, `validate` against run metadata, `registry check` sheet for coworkers; effective configuration per (run, condition) | Acceptance: inventory of the Drive runs; check sheet listing the 10 TECU and 3,000/4,000 km spline runs as unregistered, and the known TODO values; boost settings null for `no_boost`. **The sheet goes to the coworkers at this point**, so registry completion runs in parallel with M2–M6. |
+| **M2 Validation data** | `validation.yaml` import and hashing; ISR and ionosonde loaders; filled-gate detection; uncertainty $u_g$; calibration factor and H8 | Unit tests on synthetic profiles with known fills. Acceptance on the Millstone Hill file: about 1,346 filled cells detected; relative-σ table of 8.0d.1 reproduced; $c_h$ series and its spread reported, so the "stable calibration" assumption is checked on real data at this stage. |
+| **M3 Hour-level characteristics** | H1 code version (file times, `server` branch history, fingerprints); H2–H3; H4–H4c coverage; H5–H7 ray geometry; context of Section 7 | Unit tests: coverage on a small synthetic mesh with known rays, including centre on a vertex, on an edge and inside a triangle; band recombination. Acceptance on 4,000 km, 27 Aug 14 UT: 65 profiles / 10,699 rays; tangent altitudes within $3\times10^{-5}$ km of the saved ones; 47 rays below 0.65; the code commits quoted in Section 5.1 (`4bde5b5`, `d67eb86`) reproduced. |
+| **M4 Intermediate products and archiving support** | Tier R from raw outputs and from npz; `<hour>/postproc/` with manifest; database mirror; `verify-postproc`; "to archive" list; `verify-archive`, `mark-archived` | Acceptance: where both exist (one batch per hour), raw and npz products agree, and match the run's `dual_isr_errors.csv` to rounding (the npz QC already showed ~1e-12); manifest checksums verified after a copy; a modified file is detected. |
+| **M5 Core style-level characteristics** | S1; S6 from saved values or the plot reader; S2–S5; S7, S7u, S8; S9 peaks version 2 | Unit tests: peak rules on synthetic profiles (clear E layer, no layer giving `max_in_range`, edge maximum giving missing F2); relative TEC floor; shape normalisation. Acceptance: S9 forecast/analysis F2 values equal `tabulate_nmf2_hmf2.py` where the definitions agree; S7 analysis errors reproduce `pooled_rmse.csv`; the plot reader agrees with saved convergence once Phase 7 runs exist. |
+| **M6 Diagnostic characteristics** | S10 impact attribution; S12; S13; S11; S11b (on demand) | Unit tests: S10 closure exact for a decomposition that adds up; S11b on a synthetic hour with one RO profile given a 5 TECU bias — that profile must be the one flagged; S13 on a field with planted negative and wavy columns. Acceptance: S10 on real hours with `closure` reported; S11 ≤ A1 in most rows; S13 matches the earlier `field_stats` where the definitions coincide. |
+| **M7 Operations** | `backup` and restore; `compact`; CSV and Excel export; operator's guide completed (14.5); first server session | Acceptance: backup restored on another machine and queried; **a dry run on the server by a coworker**, following only the guide, on 2–3 runs: stage, plan, extract, report, archive, verify, clear. Problems found go back into the guide or the code. |
+| **M8 Evaluation layer** | Section 9: paired contrasts with day-block bootstrap, decision rule, forest plots, matrix plots from the database; Q2 (boost on/off) and Q3 (within-run styles) first, then Q1, Q5–Q7, Q4 | Unit tests of the bootstrap and decision logic on synthetic data with a known effect. Acceptance: Q2 tables reviewed with the user on the first fully processed run groups. |
+
+**Order and overlap.**
+* M0–M2 come first, because everything rests on them.
+* M3 and M4 can proceed in either order.
+* The server campaign (Section 11, phase 4) can start after M5, with M6 added afterwards. Most of M6
+  works from Tier R products and the saved impact-vector files, so it needs no new staging.
+* Phase 7 (assimilation code changes, Section 12) runs alongside, starting with the cheapest and most
+  valuable items:
+  1. saving the convergence diagnostics;
+  2. saving the per-ray TEC predictions;
+  3. writing the run configuration as JSON with the code commit.
+
+### 14.4 Testing and verification
+
+* **Unit tests** go in `Postprocessing/run_evaluation/tests/`, with `pytest` as in `Assimilation_Cycle/tests/`.
+  They use synthetic data only and run in seconds.
+* **Acceptance tests** are marked `@pytest.mark.realdata` and read a small fixed set of real hours, given by
+  an environment variable pointing at a staged copy. They are skipped when the data are absent. The numbers
+  quoted in this plan become their expected values.
+* **Cross-checks against independent outputs:** the run's own `dual_isr_errors.csv`, `pooled_rmse.csv`,
+  `hourly_summary.csv` and `mode_timing.csv`, and the earlier tables (`nmf2_hmf2_table*.csv`). Any
+  difference must be explained by a documented change of definition, for example the 450 km F-peak search
+  top.
+* **Section 10** (verification of the tool) is carried out as part of M4–M6.
+
+### 14.5 Documentation
+
+The design document (this plan) is not suitable as instructions. Four documents are written for their
+readers. They grow milestone by milestone, so each milestone's demonstration includes the documentation of
+what it added.
+
+| Document | Reader | Content | Location | Written in |
+|---|---|---|---|---|
+| **Server operator's guide** | coworkers running post-processing on the server | installation (`pipenv install` or `pip install -r`); creating a database (`init`); the processing cycle as a step-by-step checklist (stage → plan → extract → report → archive → verify → clear → backup) with the exact commands; the "to archive" list and why a staged folder must not be deleted before archiving; changing parameters (with a reason); importing an updated registry or validation list; backup and restore; reading `report` output; troubleshooting (failed hours, lock left by a killed session, disk space, file times not preserved) | `Documentation/Run_Evaluation_Operator_Guide.md` | started in M0, completed and tested in M7 by a coworker following it alone |
+| **Registry instructions** | coworkers completing the registry | what each registry field means, where to find its value (run scripts, the `server` branch pre-update commits, run metadata), how to fill in the `registry check` sheet and re-import it | `Documentation/Run_Registry_Guide.md` | M1, sent together with the first check sheet |
+| **Analyst's guide and data dictionary** | anyone using the results: the user, coworkers, reports | how to open the database or its backup copy (pandas, DuckDB, CSV/Excel exports), with worked query examples; the tables and keys; for every column its definition (a reference to Sections 8–9), unit, level and status values. The column list is **generated from the extractor declarations**, so it cannot drift from the code. | `Documentation/Run_Evaluation_Data_Dictionary.md` (generated) plus a short guide | M0, extended with every extractor |
+| **Developer README** | whoever adds or corrects an extractor | package structure; the extractor contract (declarations, versioning, tests); how to run unit and real-data tests; how to add a parameter; how to release a definition change (plan first, then code, then version bump) | `Postprocessing/run_evaluation/README.md` | M0, updated as needed |
+
+The operator's guide is part of M7's acceptance: a coworker completes a cycle on the server following only
+the guide, and every point where they needed help becomes a correction to the guide or to the tool.
+
+### 14.6 Review and delivery
+
+* After each milestone:
+  * a short summary of what was built;
+  * the documentation added (14.5);
+  * the test results;
+  * the acceptance numbers, with any surprises.
+
+  Commits go to `chunming_dev`; merging into `develop` happens on the user's request.
+* **Definition changes** discovered during implementation (as happened with the H5 limiting altitude) are
+  written into Sections 8–9 of this plan first, agreed, then coded.
+* **Code changes in the assimilation package** (Phase 7) are proposed separately, since they affect
+  production runs on the server.
+
