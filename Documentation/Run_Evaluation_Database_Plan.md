@@ -84,6 +84,24 @@ Three points about the levels:
 
 * **Condition is its own level.** `boosted`/`no_boost` sits between hour and style. Every L3 metric is keyed by
   condition, so boosted-minus-no-boost comparisons are paired by construction.
+* **Some configuration belongs to a condition, not to the run group.** A run normally contains both a
+  `no_boost` and a `boosted` condition. The boost settings (`boost_amplitude`, e.g. 0.2, 0.3 or 0.5;
+  `boost_horizontal_scale_km`, e.g. 200 or 500; and the other `boost_*` settings) describe **only the
+  `boosted` condition**. The database therefore uses an **effective configuration** per (run, condition):
+  * the run-level configuration;
+  * plus the boost settings for `boosted`;
+  * with the boost settings set to "not applicable" (null) for `no_boost`.
+
+  Consequences:
+  * **Matching on effective configuration.** Comparisons are matched on the effective configuration. The
+    `no_boost` conditions of two runs that differ only in boost settings have **the same** effective
+    configuration: they are replicates, not a contrast.
+  * **Replicates as a check.** Such replicates check reproducibility. Identical observations and prior
+    should give identical or nearly identical results; any difference reveals random-seed or code-version
+    effects.
+  * **Pooling.** In pooled statistics the replicates are counted once (the mean over replicates per hour),
+    so they do not get extra weight.
+  * **Boost-setting comparisons** (amplitude, horizontal scale) use only `boosted` rows.
 * **Every row carries the identity of its validation data.** Validation-dependent rows have a
   `validation_id` column, for example `MIL_ISR@<content-hash>` (Section 6). Comparisons against different
   versions of a validation file are never mixed silently.
@@ -120,11 +138,14 @@ Two changes from the current CSV store:
 * **Format: per-session Parquet part files.** Each extraction session writes new rows to its own file:
   `<store>/<extractor>/part-<session-id>.parquet`.
   * No file locking, and nothing is rewritten, so a crash cannot corrupt earlier results.
-  * Concurrent sessions on different machines are safe.
+  * Only one `extract` session writes to a database at a time, enforced by a lock file (Section 4.6.4).
+    The format itself would allow concurrent writers; the lock keeps operations simple.
   * Part files are typed and compressed, and are read as one table, for example with DuckDB
     `read_parquet('<store>/peaks/*.parquet')` or with pandas.
   * The latest row per key (by `extracted_utc`) wins.
-  * A periodic `compact` step merges the part files and drops superseded rows.
+  * A periodic `compact` step merges the part files into fewer, larger files. It keeps superseded rows as
+    history (Section 4.5). Superseded rows are removed only by an explicit `prune`, which is not part of
+    routine operations.
 * **Query layer: DuckDB.** It queries the Parquet store directly, without a database server. SQLite is
   avoided because a single-file database is harder to back up while in use and is unsafe if a copy is
   queried from a shared drive.
@@ -161,8 +182,9 @@ Re-staging every run whenever a new metric is defined is the expensive part. Ext
 into two tiers:
 
 * **Tier R, reductions.**
-  * **What they are:** compact intermediate products saved in the store per (L3 key), from which most
-    metrics can later be computed without the raw run outputs.
+  * **What they are:** compact intermediate products per (L3 key), from which most metrics can later be
+    computed without the raw run outputs. They are written to the `postproc/` subfolder of each hour folder,
+    so they are archived with the run, and mirrored in the database (Section 4.6.3).
   * **What they contain:** decoded ensemble mean, spread, and selected quantiles of
     1. the forecast and analysis density profiles at each validation site (ISR, ionosonde);
     2. the profiles at each RO tangent-point location (`extra_lat/lon_tecmax_tangent`);
@@ -173,8 +195,8 @@ into two tiers:
   * **Re-staging:** needed only when a new kind of reduction is required.
   * **Sources, in order of preference:**
     1. products saved by the assimilation code itself (future runs; Section 12);
-    2. existing npz extracts written by `Run_Scoring/extract_run_diagnostics.py`, for runs whose ensembles
-       are no longer available. These already hold the observed and forecast/analysis ensemble-mean TEC per
+    2. existing npz extracts written by `Run_Scoring/extract_run_diagnostics.py`, kept in
+       `<hour>/postproc/npz/` (Section 4.6.3), for runs whose ensembles are no longer available. These already hold the observed and forecast/analysis ensemble-mean TEC per
        ray (`y`, `Yf`, `Ya`, E-region parts `YEf`/`YEa`), tangent altitude and occultation index, and the
        forecast and analysis mean, std and log10 std at each ISR station. Tier R is computed from them where
        they exist.
@@ -305,6 +327,157 @@ Similarly, H4–H4c store per-hour, per-level counts of observed and total nonze
 edges at model heights can then be re-aggregated without staging. Only the tolerances and the ray sampling
 remain staging-dependent.
 
+### 4.6 Concept of operations (OPSCON)
+
+This section describes how the tool is used in practice: where things live, what one processing session
+does, how the database is kept and backed up, and what happens when parameters, metrics, validation data or
+the registry change.
+
+#### 4.6.1 Where things live
+
+| Place | Contents | Notes |
+|---|---|---|
+| **Network storage / remote backup drives** (archive) | the run folders, MIL- and TRO-centred alike. **After post-processing, each hour folder also contains a `postproc/` subfolder** (4.6.3) | The authoritative copy of every run. Folders are staged from here and archived back here **by hand**; the tool does not access this location. |
+| **Server local disk: staging area** | the run folders being processed in the current cycle | Temporary. Emptied after a run is archived. |
+| **Server local disk: database** (`--store`) | the evaluation database: tables, parameter sets, registry and validation snapshots, logs | Permanent working copy. Never inside the staging area. |
+| **Google Drive** | dated backup snapshots of the database; exported tables and reports | Updated by hand after each cycle (4.6.6). Not used for processing. |
+| **Git repository** | the tool's code; the initial parameter defaults; the registry source files maintained by coworkers | The code commit used is recorded in every database row. |
+
+#### 4.6.2 The database files, for readers new to Parquet and DuckDB
+
+* **Parquet** is a file format for tables, used in the same way as CSV, but:
+  * each column keeps its type (numbers stay numbers, times stay times);
+  * the data are compressed;
+  * reading selected columns is fast.
+
+  A Parquet file cannot be opened in a text editor or in Excel directly. It is read with Python
+  (`pandas.read_parquet`) or with DuckDB.
+* **DuckDB** is a small database engine that runs inside Python (installed with `pip install duckdb`), with
+  no database server to install or administer. It reads Parquet files in place and answers SQL queries on
+  them, for example:
+
+  ```python
+  import duckdb
+  duckdb.sql("""SELECT run_label, style, avg(rmse_log) FROM '<store>/edp_stats/*.parquet'
+                WHERE condition = 'boosted' AND band = 'all' GROUP BY ALL""").df()
+  ```
+* **The database is a folder.** It holds one subfolder per table, each with one or more Parquet files, plus
+  `config/` (parameters, registry, validation list; Section 4.5) and `logs/`.
+* **Copying.** Copying the folder copies the whole database, so a backup is a folder copy, and a copy can be
+  queried on any computer.
+* **For non-Python users,** the `table` and evaluation commands export CSV and Excel files, so no one has to
+  use DuckDB.
+
+#### 4.6.3 Intermediate products travel with the run
+
+Post-processing writes its intermediate products **into the run folders themselves**, in a `postproc/`
+subfolder of each hour folder:
+
+```
+<run_label>/<YYYY-MM-DD_HHMMHHMM>/
+    ...                                  run outputs (unchanged)
+    postproc/
+        npz/<hour>.npz                   extract_run_diagnostics.py extract (TEC per ray, station profiles)
+        reductions/<condition>_<style>.nc   Tier R products (Section 4.2)
+        manifest.json                    what was written, when, by which code commit and parameter set, checksums
+```
+
+* **Why in the run folder.** The intermediate products are archived together with the run they were derived
+  from. A run that is staged again later brings its intermediate products with it, so a new metric that needs
+  only the intermediate products needs only the small `postproc/` subfolders staged, not the full run
+  outputs.
+* **Mirror in the database.** The database also keeps a copy of the Tier R products (`<store>/reductions/`;
+  a few MB per hour), so most new metrics can be computed with nothing staged at all. If disk space on the
+  server becomes short, the mirror can be dropped. Staging the `postproc/` subfolders then takes its place.
+* **Existing npz extracts.** The npz files made so far by `extract_run_diagnostics.py` (kept elsewhere
+  today) are copied into `postproc/npz/` of their hour folders once, as part of phase 0.
+* **Consequence for archiving.** After post-processing, **a staged run folder has changed**: it contains
+  `postproc/`. It must be archived back to network storage before it is removed from the staging area
+  (4.6.4, step 7). Otherwise the intermediate products are lost.
+
+#### 4.6.4 The processing cycle
+
+```
+ network storage ──(1) stage──▶ server staging ──(3) extract──▶ database (server disk)
+       ▲                            │   writes postproc/              │
+       └────(7) archive back────────┘                                 └──(9) backup──▶ Google Drive
+   (1), (2), (7), (8): manual          (3)–(6), (9): tool
+```
+
+One cycle processes the runs that fit on the server's disk. It is repeated until `report` shows everything
+done.
+
+**Division of work.** Staging (step 2), archiving (step 7) and clearing the staging area (step 8) are done
+**by hand** by the team. The tool never reads from or writes to network storage, and network paths are not
+part of its configuration. The tool supports the manual steps with lists and an optional check, marked
+"helper" below.
+
+1. **Choose what to stage.** `report` lists the runs that still have missing or stale results, and whether
+   they need full staging or only their `postproc/` subfolders. Choose a set that fits the free disk space;
+   the tool prints the size of each run.
+2. **Stage (manual).** Copy the chosen run folders from network storage to the staging area **preserving
+   file times** (`rsync -a SOURCE/ STAGING/`). File times are evidence for the code version (Section 5.1). A plain copy
+   that resets them loses that evidence. The tool checks that times look preserved and warns otherwise.
+3. **Preview.** Run `plan --results-root STAGING`. It lists, per extractor, the hours it will compute, skip
+   (already done) or mark unavailable. Nothing is written.
+4. **Extract.** Run `extract --results-root STAGING --store STORE`. It:
+   * writes new rows to the database;
+   * writes `postproc/` into each processed hour folder;
+   * mirrors Tier R to the database.
+
+   It can be interrupted and restarted at any time; finished hours are not redone. Only one `extract` runs
+   at a time per database, enforced with a lock file.
+5. **Check.** `report` shows coverage and failures. Failed hours keep their error message, so they can be
+   fixed (for example a missing input) and redone with `--retry-failed`.
+   * `report` also shows the **"to archive" list**: every run folder whose `postproc/` content was written or
+     changed since it was last marked archived.
+   * These folders now contain results that exist nowhere else.
+6. **Verify the postproc output.** `verify-postproc --results-root STAGING` checks that every processed hour
+   has a complete `postproc/manifest.json` and that the checksums match.
+7. **Archive (manual).** Copy the folders on the "to archive" list back to network storage
+   (`rsync -a STAGING/<run> NETWORK/`).
+   * Only the new `postproc/` subfolders are transferred; the run outputs are unchanged.
+   * **Helper:** `verify-archive --archive PATH --results-root STAGING`. The archive path is typed at the
+     time; it is not stored. It compares the archived `postproc/` files with their manifests and, if they
+     match, marks the runs as archived in the database, which removes them from the "to archive" list.
+   * The check is optional. A coworker can instead tick the runs off by hand (`mark-archived RUN ...`).
+8. **Clear the staging area (manual).** Delete a run folder from staging only after it is off the "to archive"
+   list. Deleting earlier loses its intermediate products. They could be regenerated, but only by staging
+   and processing the run again.
+9. **Back up the database.** Back it up after each cycle, or at least daily during a campaign (4.6.6).
+
+#### 4.6.5 Other maintenance cycles
+
+| Event | What to do | Staging needed? |
+|---|---|---|
+| A parameter value changes | `params set NAME=VALUE --reason "…"`, then `plan` shows the stale rows, then `extract` | Usually none; only for parameters marked "yes" in Section 4.5 |
+| A new metric is added | Write the extractor, commit it, then `plan` and `extract` | None if it uses Tier R products, which are in the database mirror; otherwise the `postproc/` subfolders or full runs, as `plan` reports |
+| An extractor is corrected | Increase its `VERSION`, commit, then `plan` and `extract` | As for a new metric |
+| Validation data change (new or revised file) | Update and import `validation.yaml`, then `plan` and `extract` | None for metrics computed from Tier R products |
+| The registry is updated by coworkers | `registry check` produces the completeness sheet; after it is filled in, `registry import FILE --reason "…"` | None; only the configuration columns change (Section 5) |
+| New runs are made | Add them to the registry and stage them in the next cycle | Yes, once |
+
+Superseded rows stay in the database, tagged with their parameter set, code version and validation version
+(Section 4.5). Results computed before and after a change can therefore be compared.
+
+#### 4.6.6 Backup and restore
+
+* **Backup.** `backup --store STORE --to "<Google Drive>/…/tomography_postproc/run_evaluation_db/"`:
+  1. compacts the database (merges the part files; all rows, including superseded ones, are kept);
+  2. writes a dated snapshot `run_eval_db_<YYYYMMDD_HHMM>/` with a checksum manifest;
+  3. copies it to the destination.
+
+  It runs only when no `extract` is running. The Google Drive copy is a backup and a read-only copy for
+  analysis on laptops. Processing is never run against it.
+* **Retention.** Snapshots are kept for at least the last 10 cycles, and permanently for any snapshot used
+  in a report. Every report records its snapshot name.
+* **Restore.** Copy a snapshot back to the server's disk and point `--store` at it. The database is
+  self-describing: it holds its parameters, registry and validation snapshots (Section 4.5). After a restore,
+  `plan` shows what has to be redone to catch up, for example the cycles made after the snapshot. The
+  `postproc/` subfolders on network storage are not affected by a restore.
+* **What is not backed up by this command:** the run folders and their `postproc/` subfolders. They are
+  protected by the network storage archive (step 7).
+
 ## 5. Run registry (L1)
 
 The registry is maintained by hand, in YAML, keyed by run folder name.
@@ -315,7 +488,10 @@ The registry is maintained by hand, in YAML, keyed by run folder name.
 * **Schema:** a fixed set of configuration keys, each with units and a code default:
   * `site`, `roi_center`, `roi_radius_km`, `obs_sigma_tecu`, `ro_los_fraction_required`,
     `iri_sampling_scale`, `pca_retention_scale`;
-  * `boost_amplitude`, `boost_horizontal_scale_km`;
+  * `boost_amplitude`, `boost_horizontal_scale_km` and any other `boost_*` key: **apply to the `boosted`
+    condition only**. They are stored as run-level fields for convenience, and the effective configuration
+    of `no_boost` sets them to null (Section 3.1). Should a future run carry boost variants as more than
+    one boosted condition, a `conditions:` block per condition takes over;
   * `styles`, `spline_transform`, `pow_alpha`;
   * `period`, `hours`, `notes`.
 * **Checks:** a `validate` subcommand flags unknown keys, missing values, and mismatches between the
@@ -452,6 +628,29 @@ reprocessing is expected.
   become stale. The next `extract` recomputes them from the Tier R products, so no staging is needed. Old rows
   stay in the store, tagged with the old `validation_id`, so results can be compared across validation
   versions.
+* **ISR calibration and the choice of reference per quantity.** An ISR's absolute density depends on its
+  calibration. The Millstone Hill ISR is suspected of a calibration problem: its NmF2 disagrees
+  systematically with the ionosonde and with the analyses. Each site entry in `validation.yaml` therefore
+  carries:
+  * `isr_calibration`: `ok` or `suspect`;
+  * `nmf2_reference`: `isr` or `ionosonde`. It defaults to `ionosonde` when the calibration is suspect.
+
+  For a site with suspect calibration, an **ionosonde-calibrated ISR profile** is derived. The calibration is
+  assumed stable over a campaign, so one factor per site and campaign is applied (H8, 8.0d.9):
+
+  $$c_h = \frac{\mathrm{NmF2}^{\mathrm{iono}}_h}{\mathrm{NmF2}^{\mathrm{ISR}}_h}, \qquad c = \operatorname{median}_h c_h, \qquad \mathrm{Ne}^{\mathrm{ISR,cal}}_g = c\,\mathrm{Ne}^{\mathrm{ISR}}_g ,$$
+
+  * **Inputs.** The ionosonde NmF2 is matched to the ISR profile time within ±30 min. The ISR NmF2 is
+    retrieved as in S9.
+  * **Effect.** The calibrated profile keeps the ISR's shape and height structure and takes its absolute
+    level from the ionosonde.
+  * **Stored values.** $c_h$ and its time series are stored as part of H8, the ISR–ionosonde consistency
+    check: a stable $c_h$ supports a calibration offset; a scattered $c_h$ points to other problems.
+  * **Hours without an ionosonde match** still get a calibrated profile, because $c$ is a campaign
+    constant. Only the per-hour checks of H8 are unavailable for them.
+  * **Parameters.** These are `validation.isr_calibration_mode`: `per_period` (default, the stable
+    calibration assumption), `per_day` or `per_hour`, the latter two for diagnosis only; and
+    `validation.iono_match_max_dt_min` (30).
 * **Independence:** a validation data set used inside a run (for example `PCA_1D_10ex_ISR` uses ISR data to
   build its basis) is flagged per style. The evaluation layer can then separate "validated against
   independent data" from "validated against data the style has seen".
@@ -565,8 +764,7 @@ $\mathrm{Ne}_c(h_m) = F_c(h_m) \cdot x$ for $m = 1,\dots,K$, with $F_c(h_m) = f(
 
 $$F_{c,\mathrm{sum}} = \sum_{m=1}^{K} F_c(h_m), \qquad F^{J}_{\mathrm{obs}} = \sum_{j \in J} H_j,$$
 
-$$N_c = \mathrm{nz}_{\varepsilon_F}\!\left(F_{c,\mathrm{sum}}\right), \qquad
-  N^{J}_{\mathrm{obs}} = \mathrm{nz}_{\varepsilon_H}\!\left(F^{J}_{\mathrm{obs}}/\kappa\right).$$
+$$N_c = \mathrm{nz}_{\varepsilon_F}\!\left(F_{c,\mathrm{sum}}\right), \qquad N^{J}_{\mathrm{obs}} = \mathrm{nz}_{\varepsilon_H}\!\left(F^{J}_{\mathrm{obs}}/\kappa\right).$$
 
 The coverage is
 
@@ -597,9 +795,7 @@ Properties and recorded side values:
 
 A band $B = [z_{\mathrm{lo}}, z_{\mathrm{hi}})$ selects the column levels $M_B = \{m : z_{\mathrm{lo}} \le h_m < z_{\mathrm{hi}}\}$. Define
 
-$$F^{B}_{c,\mathrm{sum}} = \sum_{m \in M_B} F_c(h_m), \qquad
-  N^{B}_c = \mathrm{nz}_{\varepsilon_F}\!\left(F^{B}_{c,\mathrm{sum}}\right), \qquad
-  C^{J,B}_{c} = 100 \cdot \frac{|\,N^{B}_c \cap N^{J}_{\mathrm{obs}}\,|}{|\,N^{B}_c\,|}.$$
+$$F^{B}_{c,\mathrm{sum}} = \sum_{m \in M_B} F_c(h_m), \qquad N^{B}_c = \mathrm{nz}_{\varepsilon_F}\!\left(F^{B}_{c,\mathrm{sum}}\right), \qquad C^{J,B}_{c} = 100 \cdot \frac{|\,N^{B}_c \cap N^{J}_{\mathrm{obs}}\,|}{|\,N^{B}_c\,|}.$$
 
 Bands are configurable options. The modelling grid spans $h_1 = 90$ km to $h_K = 900$ km, so the defaults
 partition it into three bands:
@@ -619,8 +815,7 @@ the bands partition the levels, $C^{J}_{c}$ is the $|N^B_c|$-weighted mean of th
 For each validation station $q$ in `validation.yaml` (ISR or ionosonde, coordinates $p_q$) whose great-circle
 distance from $c$ is at most the ROI radius, apply 8.0b.2 and 8.0b.3 with $c$ replaced by $p_q$:
 
-$$C^{J}_{q} = 100 \cdot \frac{|\,N_q \cap N^{J}_{\mathrm{obs}}\,|}{|\,N_q\,|}, \qquad
-  N_q = \mathrm{nz}_{\varepsilon_F}\!\left(\sum_{m=1}^{K} f(p_q, h_m)\right),$$
+$$C^{J}_{q} = 100 \cdot \frac{|\,N_q \cap N^{J}_{\mathrm{obs}}\,|}{|\,N_q\,|}, \qquad N_q = \mathrm{nz}_{\varepsilon_F}\!\left(\sum_{m=1}^{K} f(p_q, h_m)\right),$$
 
 and per band likewise. Output: one row per (hour, station). Stations outside the mesh are recorded as missing
 (no nearest-vertex rule). For a station-centred run (for example MIL runs centred on the Millstone Hill ISR),
@@ -854,8 +1049,7 @@ and S6 here.
 
 For each assimilated ray $j$ and $t \in \{f, a\}$:
 
-$$\hat y^{t}_j = H_j \cdot \bar N^{t,b(j)} \;=\; \frac{1}{M}\sum_m H_j \cdot D\!\left(x^{t,b(j)}_m\right) \quad [\mathrm{TECU}],
-  \qquad d^{t}_j = \hat y^{t}_j - y_j .$$
+$$\hat y^{t}_j = H_j \cdot \bar N^{t,b(j)} \;=\; \frac{1}{M}\sum_m H_j \cdot D\!\left(x^{t,b(j)}_m\right) \quad [\mathrm{TECU}], \qquad d^{t}_j = \hat y^{t}_j - y_j .$$
 
 Sign convention: $d > 0$ means the model TEC is too high. Two companion values are stored per ray:
 
@@ -885,8 +1079,7 @@ $\hat y^f_j$, $\hat y^a_j$, $s^f_j$, $s^a_j$, $\tilde y^f_j$, $\tilde y^a_j$, $z
 total = all rays. They use the same `bands.edges_km` parameter. For RO profile $o$ and region $B$, let
 $J^{B}_o = \{ j \in J_o : z^{\tan}_j \in B \}$ (for total, $J^{B}_o = J_o$). Then
 
-$$\mathrm{RMSE}^{t,B}_o = \Big(\frac{1}{|J^B_o|}\sum_{j\in J^B_o} \big(d^t_j\big)^2\Big)^{1/2}, \qquad
-  \mathrm{bias}^{t,B}_o = \frac{1}{|J^B_o|}\sum_{j\in J^B_o} d^t_j \qquad [\mathrm{TECU}].$$
+$$\mathrm{RMSE}^{t,B}_o = \Big(\frac{1}{|J^B_o|}\sum_{j\in J^B_o} \big(d^t_j\big)^2\Big)^{1/2}, \qquad \mathrm{bias}^{t,B}_o = \frac{1}{|J^B_o|}\sum_{j\in J^B_o} d^t_j \qquad [\mathrm{TECU}].$$
 
 Both are undefined, and stored as missing, if $J^B_o = \emptyset$; the count $|J^B_o|$ is stored with them.
 
@@ -905,8 +1098,7 @@ split is therefore a split of rays by tangent altitude.
 
 For rays with absolute TEC (`tec_type = absolute`) and $y_j \ge y_{\min}$:
 
-$$r^t_j = \frac{d^t_j}{y_j}, \qquad
-  \mathrm{relRMSE}^{t,B}_o = 100\,\Big(\frac{1}{|J^{B,*}_o|}\sum_{j \in J^{B,*}_o} (r^t_j)^2\Big)^{1/2} \quad [\%],$$
+$$r^t_j = \frac{d^t_j}{y_j}, \qquad \mathrm{relRMSE}^{t,B}_o = 100\,\Big(\frac{1}{|J^{B,*}_o|}\sum_{j \in J^{B,*}_o} (r^t_j)^2\Big)^{1/2} \quad [\%],$$
 
 where $J^{B,*}_o = \{ j \in J^B_o : y_j \ge y_{\min} \}$. The relative bias is
 $100 \cdot \mathrm{mean}(r^t_j)$. Pooled hour values and IGS are treated as in S4. The number of rays
@@ -1050,8 +1242,7 @@ Each profile is divided by its own F2 peak density, so the comparison reflects s
 the peak-density error already measured in `peaks` and S7. On the valid gates $G^*$ of 8.0c.6, for each
 profile $P \in \{\mathrm{obs}, f, a\}$:
 
-$$N^{\mathrm{peak}}_P = \mathrm{NmF2}_P, \qquad
-  \nu_P(z_g) = \frac{\mathrm{Ne}_P(z_g)}{N^{\mathrm{peak}}_P}.$$
+$$N^{\mathrm{peak}}_P = \mathrm{NmF2}_P, \qquad \nu_P(z_g) = \frac{\mathrm{Ne}_P(z_g)}{N^{\mathrm{peak}}_P}.$$
 
 * **Peak density.** $\mathrm{NmF2}_P$ comes from `retrieve_peak` on the same gates, with the F search range
   $[\,\text{E top}, \text{F top}\,] = [150, 450]$ km of `peaks`: maximum gate plus a 3-point log10 parabola.
@@ -1151,20 +1342,20 @@ retrievals are expected to be less reliable than F-region ones, both in the mode
 gates. E statistics are therefore reported with their gate counts and `e_peak_type`, so they can be filtered
 or down-weighted in the evaluation.
 
-### 8.0d Proposed characteristics from the analysis plan — to be specified
+### 8.0d Characteristics from the analysis plan
 
 These are needed by Section 9 (Q3 stability, Q7 diagnosis). Outlines are given in 9.2.3 and 9.3 (Q7). Full
 definitions will follow the template above once agreed.
 
 | # | Name | Purpose | Inputs | Status |
 |---|---|---|---|---|
-| S10 | `impact_attribution` | per-RO contribution to the analysis increment at each station; alignment with the ISR correction | `impact_vectors/<station>/batchNNNN_data.nc` (runs since 2026-11-05) | proposed |
+| S10 | `impact_attribution` | per-RO contribution to the analysis increment at each station; alignment with each reference and with the net change; dominance, cancellation, closure (8.0d.6) | `impact_vectors/<station>/batchNNNN_data.nc` (runs since 2026-11-05) | specified |
 | S7u | `edp_err_uncertainty` | S7 measured against the ISR's own uncertainty; reliable-gate RMSE (8.0d.2) | ISR `Ne_standard_deviation` | specified |
 | S11 | `representation_error` | best achievable profile error of the style's parameterization at the station: context for S7 (8.0d.3) | `*_parameterized.nc`, validation profile | specified |
 | S11b | `tec_best_fit` | best achievable fit to the measured TEC; per-RO misfit at that fit flags inconsistent RO data (8.0d.4) | $H$, ray data, `*_parameterized.nc`, ensembles | specified; on demand |
-| S12 | `spread_error` | ensemble spread vs actual error at the station, per band | Tier R station profiles (mean, spread) | proposed |
-| S13 | `physicality` | negative or non-finite densities, number of F-layer peaks, extreme gradients | decoded ensembles / Tier R | proposed |
-| H8 | `isr_ionosonde_consistency` | bottomside agreement between ISR and ionosonde, per station and hour | validation data only | proposed |
+| S12 | `spread_error` | errors, spread and change from prior to analysis, judged relative to the disagreement between ISR and ionosonde (8.0d.7) | Tier R station profiles (mean, spread, quantiles); references | specified |
+| S13 | `physicality` | non-finite, non-positive and extreme densities, waviness (number of peaks per column), whole grid and centre region (8.0d.8) | decoded ensembles | specified |
+| H8 | `isr_ionosonde_consistency` | per station and hour: calibration factor $c_h$ and period factor $c$, hmF2 difference, bottomside disagreement after calibration, disagreement flag (8.0d.9) | validation data only | specified |
 
 #### 8.0d.1 ISR uncertainty and filled gates (used by S7u, S11)
 
@@ -1276,8 +1467,7 @@ C2).
 **Definition.** For L3 key (run, hour, condition, style) with assimilated rays $J$, measured TEC $y_j$ and
 observation-error standard deviation $\sigma_j$:
 
-$$x^{\star} = \arg\min_{x} \; \Phi(x), \qquad
-  \Phi(x) = \sum_{j \in J} \rho_k\!\left(\frac{H_j \cdot D(x) - y_j}{\sigma_j}\right).$$
+$$x^{\star} = \arg\min_{x} \; \Phi(x), \qquad \Phi(x) = \sum_{j \in J} \rho_k\!\left(\frac{H_j \cdot D(x) - y_j}{\sigma_j}\right).$$
 
 * **No prior term.** This is the best fit the parameterization allows, not an analysis.
 * **Loss.** $\rho_k$ is the Huber loss with threshold $k$ (parameter `s11b.huber_k`, 2):
@@ -1327,6 +1517,197 @@ computed **on demand**: for the Q7 cases, a random control sample of equal size,
 explicitly (`extract --extractors s11b --select ...`). It is not computed for every row. The database
 records which rows have it.
 
+#### 8.0d.5 Common notation for S10, S12 and H8: references at a station
+
+For station $q$, batch $b$, the following are defined on the model heights $h_k$ of the station column.
+
+**References** $r \in \mathcal{R}_q$:
+* `isr`: the raw ISR profile;
+* `isr_cal`: the ionosonde-calibrated ISR profile (Section 6), at sites with `isr_calibration: suspect`;
+* `iono`: the ionosonde vertical profile, bottomside only.
+
+Each reference is matched in time as in S7. It is interpolated log-linearly onto the model heights **only
+inside its own coverage**, $M_r$. Nothing is extrapolated:
+* ISR: $M_r = \{k : z^{\mathrm{ISR}}_{\min} \le h_k \le z^{\mathrm{ISR}}_{\max}\}$, excluding filled gates;
+* ionosonde: $M_r = \{k : z^{\mathrm{iono}}_{\min} \le h_k \le \mathrm{hmF2}^{\mathrm{iono}}\}$.
+
+**Model profiles:** $\mathrm{Ne}^{f}(h_k)$ and $\mathrm{Ne}^{a}(h_k)$, the forecast and analysis ensemble
+means at the station (8.0c.6).
+
+**Increment and correction:**
+* the analysis increment $\delta(h_k) = \mathrm{Ne}^{a}(h_k) - \mathrm{Ne}^{f}(h_k)$, the change made by
+  the analysis;
+* the correction needed according to reference $r$: $d_r(h_k) = \mathrm{Ne}^{r}(h_k) - \mathrm{Ne}^{f}(h_k)$,
+  for $k \in M_r$.
+
+**Masked inner product and norm:** $\langle u, v\rangle_M = \sum_{k \in M} u_k v_k$,
+$\lVert u\rVert_M = \langle u,u\rangle_M^{1/2}$, and the cosine
+$\cos_M(u,v) = \langle u,v\rangle_M / (\lVert u\rVert_M \lVert v\rVert_M)$. The cosine is undefined if either
+norm is 0. Without a mask, $M$ is the set of all levels.
+
+**Bands:** every quantity below is also computed with $M$ restricted to a band of 8.0b.3 (E, F, topside).
+
+Densities are linear (m$^{-3}$) in S10, as in the impact-vector files. S12 works in $\log_{10}$.
+
+#### 8.0d.6 S10: impact attribution of RO profiles
+
+**Input.** `impact_vectors/<station>/batchNNNN_data.nc`, written by runs since 2026-11-05 (`8619627`). It
+holds, per RO (or IGS) entry $\ell$ of the batch, the impact profile $I_\ell(h_k)$: the part of the analysis
+increment at the station attributable to entry $\ell$'s observations. The decomposition is approximate,
+from a `centering="mean"` diagnostic pass (`Assimilation_Cycle/impact_vectors.py`). The file also holds the
+forecast profile used. Their sum over entries is $\hat\delta = \sum_\ell I_\ell$.
+
+**Per entry $\ell$:**
+
+| Quantity | Definition | Meaning |
+|---|---|---|
+| `impact_total` $T_\ell$ | $\sum_k \lvert I_\ell(h_k)\rvert$ | size of the profile's influence at the station |
+| `impact_share` | $T_\ell / \sum_{\ell'} T_{\ell'}$ | its share of all influence |
+| `align_<r>` | $\cos_{M_r}(I_\ell,\, d_r)$, for each reference $r$ | $+1$: pushes the station profile exactly towards reference $r$; $-1$: exactly away from it; near 0: sideways, changing it where $r$ says nothing needs changing |
+| `proj_<r>` | $\langle I_\ell, d_r\rangle_{M_r} / \lVert d_r\rVert_{M_r}$ (m$^{-3}$) | signed amount of the needed correction that the profile supplies (negative: it adds to the error) |
+| `align_net` | $\cos(I_\ell,\, \hat\delta)$ | $+1$: pushes the same way as all profiles together; negative: **conflicts** with the net change of the other profiles |
+
+`align_<r>` is computed for every available reference (`isr`, `isr_cal`, `iono`). A profile that pushes
+towards the ionosonde but away from the raw ISR is then visible as such, rather than being judged by one
+reference only.
+
+**Per (batch, station), summarising the hour:**
+
+| Quantity | Definition | Meaning |
+|---|---|---|
+| `top1_share`, `top3_share` | largest share; sum of the three largest | concentration of influence |
+| `dominated` | `top1_share` $> 0.5$ | a single profile determines more than half of the change at the station |
+| `cancellation` $\chi$ | $1 - \lVert\hat\delta\rVert \,/\, \sum_\ell \lVert I_\ell\rVert$ | 0: all profiles push the same way; close to 1: their pushes largely cancel |
+| `conflict_share` | $\sum_{\ell:\, \langle I_\ell,\hat\delta\rangle < 0} \lvert\langle I_\ell,\hat\delta\rangle\rvert \,\big/\, \sum_\ell \lvert\langle I_\ell,\hat\delta\rangle\rvert$ | the share of influence, along the net direction, that opposes the net change |
+| `n_toward_<r>`, `n_away_<r>` | number of profiles with `align_<r>` $> 0.3$ / $< -0.3$ | how many profiles help or hurt with respect to reference $r$ |
+| `net_align_<r>` | $\cos_{M_r}(\hat\delta,\, d_r)$ | whether the total change moved towards reference $r$ |
+| `closure` $\kappa$ | $\lVert \hat\delta - \delta\rVert / \lVert\delta\rVert$ | accuracy of the decomposition itself: do the parts add up to the actual analysis change? |
+| `s10_reliable` | $\kappa \le 0.2$ | the per-profile numbers can be trusted for this batch |
+
+**How to read the two checks**, which answer different questions:
+
+* **`closure` is a check on the method.** The decomposition is linearised and approximate. If the parts do
+  not add up to the actual analysis change ($\kappa > 0.2$), the per-profile numbers are not reliable for
+  that batch. S10 is then reported with `s10_reliable = false` and left out of the Q7 cause tests. Such
+  batches are themselves informative: strongly non-linear analyses.
+* **`cancellation`, `conflict_share` and `align_net` describe the data.** They say whether the RO profiles
+  agree with each other about how the station profile should change. A profile with negative `align_net`
+  demands a change that the other profiles, taken together, oppose. In other words, it is outvoted by the
+  rest. High cancellation means the profiles pull in opposite directions, which points to inconsistent RO
+  data (cause C2) or to horizontal structure the parameterization cannot represent (C3). S11b (per-profile
+  misfit at the best TEC fit) helps tell these apart.
+
+**Parameters:**
+* `s10.dominance_share`: 0.5 (confirmed);
+* `s10.closure_max`: 0.2;
+* `s10.align_threshold`: 0.3, for counting profiles towards or away.
+
+**Availability:**
+* runs from 2026-11-05 on;
+* only at the query points configured in each run, normally the ISR station;
+* references only where matched.
+
+#### 8.0d.7 S12: consistency of ensemble spread, errors and references
+
+The forecast or analysis error at the station can only be judged against a reference, and the references
+themselves disagree. S12 therefore measures the model's errors **relative to how well the two references
+agree with each other**.
+
+Work in $\log_{10}$ Ne on the model heights, for $t \in \{f, a\}$ and reference $r$:
+
+* model error: $e_{t,r}(h_k) = \log_{10}\mathrm{Ne}^{t}(h_k) - \log_{10}\mathrm{Ne}^{r}(h_k)$, for $k \in M_r$;
+* ensemble spread: $s_t(h_k)$, the standard deviation over members of $\log_{10}$ of the decoded member
+  densities at the station;
+* reference disagreement on the common coverage $M_\cap = M_{\mathrm{isr}^*} \cap M_{\mathrm{iono}}$ (the
+  bottomside):
+  $D(h_k) = \log_{10}\mathrm{Ne}^{\mathrm{isr}^*}(h_k) - \log_{10}\mathrm{Ne}^{\mathrm{iono}}(h_k)$, where
+  $\mathrm{isr}^*$ is `isr_cal` at sites with suspect calibration and `isr` otherwise.
+
+All root-mean-squares below are over the stated mask: $\mathrm{rms}_M(u) = \lVert u\rVert_M / \sqrt{\lvert M\rvert}$.
+
+| Quantity | Definition | Meaning |
+|---|---|---|
+| `ref_disagreement` $\Delta_{\mathrm{ref}}$ | $\mathrm{rms}_{M_\cap}(D)$ (dex) | how far apart the two references are; the resolution limit of any comparison on the bottomside |
+| `resolvability_<t>_<r>` $Q_{t,r}$ | $\mathrm{rms}_{M_\cap}(e_{t,r}) / \Delta_{\mathrm{ref}}$ | $Q \le 1$: the model error is no larger than the disagreement between the references, so it cannot be resolved; $Q > 1$: the model is distinguishably off |
+| `ref_agreement_of_change_<t>` | the signs of $\mathrm{rms}_{M_\cap}(e_{a,r}) - \mathrm{rms}_{M_\cap}(e_{f,r})$ for $r$ = isr\* and iono | **both negative:** the analysis improved according to both references; **both positive:** it got worse according to both; **mixed:** the references disagree on whether it improved |
+| `change_resolvable` | $\lvert \mathrm{rms}(e_{a,r}) - \mathrm{rms}(e_{f,r})\rvert > \Delta_{\mathrm{ref}}$ for both $r$ | the change from prior to analysis exceeds the references' disagreement |
+| `spread_ratio_<t>_<r>` $\mathrm{SR}_{t,r}$ | $\mathrm{rms}_{M_r}(e_{t,r}) \,/\, \big(\frac{1}{\lvert M_r\rvert}\sum_{k\in M_r} (s_t^2 + u_r^2)\big)^{1/2}$ | about 1: the spread plus the reference uncertainty explains the actual error; $> 1$: the ensemble is **overconfident**; $< 1$: underconfident |
+| `coverage90_<t>_<r>` | the share of $k \in M_r$ where $\mathrm{Ne}^r(h_k)$ lies in the ensemble's 5–95% range | about 0.9 for a consistent ensemble, ignoring reference error |
+
+* **Reference uncertainty** $u_r$ in $\mathrm{SR}$:
+  * **ISR:** $u_{\mathrm{isr}}$ from 8.0d.1.
+  * **Ionosonde:** the files carry no per-gate uncertainty, so $u_{\mathrm{iono}}$ is estimated from the
+    reference disagreement, pooled over all matched hours of a site and campaign:
+    $u_{\mathrm{iono}}^2 = \max\big(0,\ \overline{D^2} - \overline{u_{\mathrm{isr}}^2}\big)$, treating the
+    two references as independent. If that is not positive, a floor of 0.05 dex is used and the row
+    records `u_iono_floor`.
+* **Per band** where the coverage allows; the ionosonde has no topside, so topside values exist only for the
+  ISR.
+* **Without one of the two references** in an hour, $\Delta_{\mathrm{ref}}$, $Q$ and the change agreement are
+  unavailable. Only $\mathrm{SR}$ and the coverage against the remaining reference are reported, flagged
+  `single_reference`.
+* **Interpretation for Q7 (C4):** a forecast with $\mathrm{SR}_f \gg 1$ (overconfident prior) cannot be
+  corrected much by the data, which goes with "prior-inherited" errors. An analysis with
+  $\mathrm{SR}_a \gg 1$ claims more certainty than it has.
+
+#### 8.0d.8 S13: physicality of the analysed field
+
+Evaluated on the decoded density field $N^{t}_m(h_k, v)$ (members $m$) and its ensemble mean $\bar N^{t}$,
+for $t \in \{f, a\}$. Two domains:
+* the whole grid;
+* the columns within 500 km of the ROI centre (parameter `s13.centre_radius_km`).
+
+| Quantity | Definition |
+|---|---|
+| `nonfinite_frac` | the share of member values that are not finite |
+| `nonpositive_mean_frac`, `nonpositive_member_frac` | the share of grid values with $\bar N \le 0$; the share of member values $\le 0$. Negative densities are non-physical. They are expected only from linear transforms, which is why there is no separate lower bound. |
+| `extreme_mean_frac`, `extreme_member_frac` | the share of values above $N_{\max} = 2\times 10^{12}$ m$^{-3}$ (densities above this are rare) |
+| `max_mean`, `p999_member` | largest mean value; 99.9th percentile of member values |
+| `n_peaks` per column | the number of local maxima of $\log_{10}\max(\bar N, 10^{6})$ along the column with topographic prominence $\ge 0.1$ dex, counting maxima at the top or bottom level (as `count_peaks` in `Run_Scoring/extract_run_diagnostics.py`) |
+| `wavy_mean_frac`, `wavy_member_frac` | the share of columns with `n_peaks` $\ge 3$; for members, over up to 200 randomly chosen members (fixed seed) |
+| `physical_ok` | `nonfinite_frac` = 0, `nonpositive_mean_frac` = 0, `extreme_mean_frac` = 0, and `wavy_mean_frac` below 0.01, all in the centre domain |
+
+* **Wavy columns.** Up to two peaks per column are physical (E and F). Three can occur in daytime (E, F1,
+  F2), so the wavy share is reported together with the solar zenith angle (Section 7) and not treated as a
+  hard failure.
+* **Parameters:**
+  * `s13.extreme_ne`: $2\times10^{12}$ m$^{-3}$, tightened from the $5\times10^{12}$ of the earlier
+    scoring code;
+  * `s13.waviness_prominence`: 0.1 dex;
+  * `s13.wavy_peaks`: 3;
+  * `s13.members`: 200;
+  * `s13.centre_radius_km`: 500;
+  * `s13.wavy_ok_frac`: 0.01.
+* **Gradients.** A vertical-gradient check (scale height) is not included for now.
+
+#### 8.0d.9 H8: ISR–ionosonde consistency and ISR calibration factor
+
+H8 is an L2 characteristic per (station, hour), computed from the validation data alone. It is
+independent of the runs and is computed once per hour, shared by all runs.
+
+* **Calibration factor per hour:** $c_h = \mathrm{NmF2}^{\mathrm{iono}}_h / \mathrm{NmF2}^{\mathrm{ISR}}_h$,
+  with the ISR NmF2 from S9 on the raw ISR profile and the ionosonde NmF2 from its file, matched within
+  ±30 min.
+* **Calibration factor per period.** The calibration is assumed **stable**, because no independent
+  calibration information is available. The factor applied to form `isr_cal` (Section 6) is the median
+  over all matched hours of the site and campaign:
+
+  $$c = \operatorname{median}_h\, c_h .$$
+
+  * **Stored:** the spread of $c_h$ (interquartile range in dex, and its trend over the period), as the
+    check of the stability assumption.
+  * **Unstable calibration:** if the interquartile range of $\log_{10} c_h$ exceeds 0.1 dex, the period is
+    flagged `calibration_unstable`. Results that depend on `isr_cal` are then reported with that warning.
+* **Peak height difference:** $\Delta\mathrm{hmF2}_h = \mathrm{hmF2}^{\mathrm{ISR}}_h - \mathrm{hmF2}^{\mathrm{iono}}_h$ (km).
+* **Bottomside shape difference after calibration:** $\Delta_{\mathrm{ref},h} = \mathrm{rms}_{M_\cap}(D)$,
+  as in S12, using `isr_cal`.
+* **Disagreement flag:** `ref_disagree` = $\Delta_{\mathrm{ref},h} > 0.15$ dex or
+  $\lvert\Delta\mathrm{hmF2}_h\rvert > 20$ km. These thresholds are agreed for now. The flag marks hours
+  whose reference is in doubt; it is used for the reference-side label V in Q7.
+* **Inputs.** The paths of the ISR and ionosonde files are part of the post-processing configuration
+  (`validation.yaml`, Section 6) and are set before the post-processing is run. H8 is recomputed whenever a
+  validation file changes (content hash).
+
 ### 8.1 Implemented
 
 | Name | Level | Content |
@@ -1363,8 +1744,8 @@ Groups A, B and C are partly specified by S2–S8 in 8.0c.
 ## 9. Evaluation and analysis plan
 
 Status: **draft for review** (2026-12-01). The questions in 9.1 come from the user; their detailed design
-(9.3–9.5) is a proposal for review. The decision thresholds (9.2.5) were confirmed on 2026-12-01. The
-outlier and "worse than prior" cutoffs of T2/T3 (9.2.3) are still proposals. The analyses run on the
+(9.3–9.5) is a proposal for review. The decision thresholds (9.2.5), the consensus-outlier definition (T2)
+and the role of "worse than prior" (T3, descriptive only) were settled on 2026-12-01. The analyses run on the
 database only. Scripts go in `Postprocessing/evaluation/`; queries use DuckDB or pandas.
 
 ### 9.1 Questions
@@ -1377,7 +1758,7 @@ database only. Scripts go in `Postprocessing/evaluation/`; queries use DuckDB or
 | Q4 | Effect of the other settings: observation error (5 vs 10 TECU), IRI sampling scale, PCA retention scale, LOS fraction required | one-setting contrasts where they exist (9.3) |
 | Q5 | When does the analysis help or hurt? Dependence on data coverage, local time, geophysical conditions and site | regression or stratification of the analysis-minus-prior improvement on H- and context characteristics |
 | Q6 | Does a better fit to the assimilated TEC mean a better EDP? Are some configurations over-fitting? | relation between S2–S5 (fit) and S7–S9 (independent validation) |
-| Q7 | What causes the large EDP errors? | large-error cases vs all other rows: classification by origin (prior, analysis, validation) and tests of candidate causes, including per-RO impact attribution |
+| Q7 | What causes the large EDP errors? | correlation of the errors and analysis increments with characteristics of the hour, observations and run (coverage, RO counts, receiver mix, RO misfit, impact attribution); consensus outliers reviewed as examples |
 
 Further questions are added as rows. Each must name its comparison and its primary metric (9.2).
 
@@ -1389,11 +1770,22 @@ Further questions are added as rows. Each must name its comparison and its prima
   the ISR station, so the centre EDP is validated by S7–S9 at the centre station. Other stations inside the
   ROI (for example Svalbard in Tromsø runs) are secondary targets, analysed in the same way and reported
   separately.
-* **Independent reference.** ISR first, ionosonde second (bottomside only). TEC fit (S2–S5) is not
-  validation (Section 6), and is used only in Q6 and as a diagnostic.
+* **Independent reference, by quantity.** ISR and ionosonde measure different things well, and an ISR can
+  have a calibration problem in absolute density. The Millstone Hill ISR is suspected of one. The reference
+  is therefore set per quantity and per site, in `validation.yaml` (Section 6):
+  * **Peak density (NmF2) and absolute density:** the ionosonde where the site's ISR calibration is in
+    doubt (`isr_calibration: suspect`, currently Millstone Hill); otherwise the ISR, cross-checked with the
+    ionosonde.
+  * **Profile shape (S8), hmF2, band structure:** the ISR. These do not depend on its absolute calibration.
+  * **Absolute profile error (S7) at a site with suspect calibration:** reported against both the raw ISR
+    and an **ionosonde-calibrated ISR** profile (Section 6). The calibrated version is the primary one.
+  * **Ionosonde comparisons:** bottomside only.
+
+  TEC fit (S2–S5) is not validation (Section 6). It is used only in Q6 and as a diagnostic.
 * **Baseline.** The **prior**: the forecast of batch 1 of `no_boost`, the decoded IRI-sample ensemble mean.
-  Every configuration is also judged by its improvement over this baseline. A configuration that is
-  "better than another" but not better than the prior has not shown value.
+  The improvement over the prior is reported for every configuration, measured against the reference
+  designated for each quantity. A comparison with a mis-calibrated reference would make a low-biased prior
+  look good: the IRI climatology gives lower peak densities than the ionosonde measures.
 
 #### 9.2.2 Accuracy metrics
 
@@ -1401,8 +1793,8 @@ Further questions are added as rows. Each must name its comparison and its prima
 
 | Aspect | Metric | From |
 |---|---|---|
-| A1 profile | `rmse_log` over all valid ISR gates (dex) | S7 |
-| A2 F2 peak density | $\lvert$`dlogNmF2`$\rvert$ (dex) | S9 |
+| A1 profile | `rmse_log` over all valid ISR gates (dex); against the ionosonde-calibrated ISR at sites with suspect calibration | S7 |
+| A2 F2 peak density | $\lvert$`dlogNmF2`$\rvert$ (dex) against the site's NmF2 reference (ionosonde at Millstone Hill) | S9 |
 | A3 F2 peak height | $\lvert$`dhmF2`$\rvert$ (km) | S9 |
 | A4 profile shape | `shape_rmse` over all valid gates | S8 |
 
@@ -1421,12 +1813,16 @@ the mean over the analysed hours. $\mathrm{SS} > 0$ means the analysis is better
 | # | Sense | Metric |
 |---|---|---|
 | T1 | Consistent across hours | the spread of the per-hour error: the interquartile range and the 90th percentile of the primary error over hours (smaller is more stable), and the worst hour |
-| T2 | Few failures | the fraction of hours (per condition and style) with run failure or non-convergence (S6, `status`), with a missing F2 peak, or with an outlier, defined as $\lvert$`dlogNmF2`$\rvert > 0.3$ dex (factor 2) or $\lvert$`dhmF2`$\rvert > 50$ km |
-| T3 | Rarely worse than the prior | the fraction of hours in which the analysis error exceeds the prior error by more than a margin (0.05 dex for A1/A2, 10 km for A3) |
+| T2 | Few failures | the fraction of hours (per condition and style) with run failure or non-convergence (S6, `status`), with a missing F2 peak, or with a **consensus outlier**: the analysis NmF2 differs from **both** the ISR and the ionosonde NmF2 by more than 0.3 dex (factor 2), or its hmF2 from both by more than 50 km. Hours with only one reference are not flagged; they are counted as `single_reference`. |
+| T3 | Change relative to the prior (descriptive) | the fraction of hours in which the analysis is better, unchanged or worse than the prior, against the reference designated for the quantity, with noise margins of 0.05 dex (about the ISR's relative uncertainty near the F peak) and 10 km (about two ISR gates). Reported, but **not** a stability criterion: "worse than the prior" is not by itself evidence of a failure, because the prior and the references have their own biases. |
 | T4 | Insensitive to secondary settings | the change in the primary metric across settings that should not matter much (boost scale, ROI radius, observation error), measured as the spread of the configuration means for a fixed style |
 
-A style is called more stable than another if it is not worse on T1–T3 and is better on at least one, with
-the uncertainty of 9.2.4. T4 is descriptive.
+A style is called more stable than another if it is not worse on T1 and T2 and is better on at least one,
+with the uncertainty of 9.2.4. T3 and T4 are descriptive.
+
+**Outliers are not removed.** Consensus outliers stay in all performance statistics. They enter only T2 and
+the selection of cases for detailed review (Q7). Excluding them would hide exactly the instability the
+evaluation is meant to measure.
 
 **Possible additions** that would sharpen "stable", to be specified as new characteristics if wanted:
 * physicality checks: negative or non-finite densities, more than one F-layer peak, unrealistic vertical
@@ -1459,7 +1855,7 @@ B has an **advantage** over A on a primary metric if:
 
 1. the 95% interval of the mean $\Delta_h$ lies below 0 (B better), and
 2. the mean improvement exceeds a practical threshold, and
-3. B is not less stable on T2 and T3 (9.2.3).
+3. B is not less stable on T2 (9.2.3).
 
 Practical thresholds (confirmed 2026-12-01):
 
@@ -1502,7 +1898,8 @@ equivalent". If the interval contains 0, the result is "not distinguishable with
 #### Q2 — Diagonal boosting
 
 * **Boost on/off.** This is the cleanest contrast in the database: `boosted` and `no_boost` share the run,
-  hour, observations and style. It is done for **every** run group and style, with A1–A4, T2 and T3.
+  hour, observations and style. It is done for **every** run group and style, with A1–A4, T2, and T3 as
+  description.
   * Output: a table of boost effect (paired mean difference and decision) by style × run group, showing
     where boosting matters and where it does not.
   * Earlier findings to confirm or revise at scale: boosting helps PCA_3D_10ex at amplitude 0.3–0.5, and
@@ -1527,7 +1924,7 @@ equivalent". If the interval contains 0, the result is "not distinguishable with
   identical configuration, compared pairwise across runs. Identical observations are checked through
   H2/H3/H4.
 * **Accuracy:** A1–A4 and skill relative to the prior, per condition.
-* **Stability:** T1–T3 per style, and T4 across the settings each style was run with.
+* **Stability:** T1 and T2 per style; T3 and T4 as description.
 * **Ranking.** A style is ranked only against styles it was compared with on the same hours. The overall
   summary is a set of pairwise decisions (9.2.5), not a single score, because not all styles share hours.
 * **Independence caveat.** PCA_1D_10ex_ISR uses ISR data to build its basis, so its ISR comparison is not
@@ -1567,65 +1964,78 @@ same is done per hour within a configuration.
 
 #### Q7 — Causes of large EDP errors
 
-The aim is to explain the large errors, not only count them. The analysis has four steps.
+The aim is to find what drives the errors, not to count or remove outliers. Outliers are never excluded
+from the performance statistics (9.2.3). The main tool is therefore **correlation of the errors with the
+characteristics of the hour, the observations and the run**, over all rows. A small set of cases is reviewed
+in detail as examples.
 
-**Step 1: select the cases.** A case is a (run, hour, condition, style, station) with a large error of the
-analysis at the station, by any of:
+**Step 1: error measures (all rows).** Per (run, hour, condition, style, station) the following are taken
+from S7–S9, each against the reference designated for that quantity (9.2.1):
 
-* an outlier of T2: $\lvert$`dlogNmF2`$\rvert > 0.3$ dex or $\lvert$`dhmF2`$\rvert > 50$ km;
-* A1 (`rmse_log`) above the 90th percentile of all analysed rows of the same station;
-* analysis worse than the prior by more than the T3 margin.
+* the signed and absolute errors of the analysis: `dlogNmF2`, `dhmF2`, A1, A4;
+* the split into prior error and analysis increment. With $\mathrm{Ne}^{\mathrm{prior}}$,
+  $\mathrm{Ne}^{a}$ and the reference on the valid gates (8.0c.6):
 
-Each case is recorded with the criteria it meets. The **control set** is all other rows of the same run
-groups.
+$$\underbrace{\mathrm{Ne}^{a} - \mathrm{Ne}^{\mathrm{ref}}}_{\text{analysis error}} = \underbrace{\mathrm{Ne}^{\mathrm{prior}} - \mathrm{Ne}^{\mathrm{ref}}}_{\text{prior error}} + \underbrace{\mathrm{Ne}^{a} - \mathrm{Ne}^{\mathrm{prior}}}_{\text{analysis increment}} .$$
 
-**Step 2: classify by origin.** The analysis error at the station is split into the prior error plus the
-change made by the analysis. With $\mathrm{Ne}^{\mathrm{prior}}$, $\mathrm{Ne}^{a}$ and
-$\mathrm{Ne}^{\mathrm{obs}}$ on the valid gates (8.0c.6):
+  The increment does not depend on the reference, so it can be analysed even where the reference is in
+  doubt.
+* the **reference disagreement** (H8): ISR versus ionosonde, in NmF2 and on the bottomside, for the same
+  hour.
 
-$$\underbrace{\mathrm{Ne}^{a} - \mathrm{Ne}^{\mathrm{obs}}}_{\text{analysis error}}
- = \underbrace{\mathrm{Ne}^{\mathrm{prior}} - \mathrm{Ne}^{\mathrm{obs}}}_{\text{prior error}}
- + \underbrace{\mathrm{Ne}^{a} - \mathrm{Ne}^{\mathrm{prior}}}_{\text{analysis increment}} .$$
+**Step 2: candidate causes and their characteristics.**
 
-Each case gets one class:
-
-| Class | Rule (on A1, in log space; margins as T3) | Meaning |
+| # | Candidate cause | Characteristics to relate to the errors and increments |
 |---|---|---|
-| P — prior-inherited | prior error large, and the analysis changed the station profile little (A1 of analysis within the T3 margin of the prior) | the data did not correct a bad prior |
-| A — analysis-induced | analysis error exceeds prior error by more than the T3 margin | the assimilation made the profile worse |
-| U — under-corrected | the analysis moved towards the observation but not enough (the error is reduced, but by less than half) | correction in the right direction, too weak |
-| V — validation-side | the ISR profile is suspect: time offset near the ±30 min limit, few valid gates, or ISR and ionosonde disagreeing on the bottomside by more than 0.15 dex (when both exist) | the "error" may be in the reference |
+| C1 | Few or no observations near the centre | H2, H4/H4a (centre coverage), H7 (nearest tangent distance), H6 (whether profiles reach the F region near the centre) |
+| C2 | One or a few RO profiles with bad TEC (levelling/DCB bias, a bad receiver such as `rec_id 8`) | S11b per-profile misfit flags; S10 impact of flagged profiles at the station; receiver mix of the hour (`rec_id`, `occ_type`) |
+| C3 | Horizontal gradients or distant RO profiles with large influence | S10 for profiles with large H7 distance; H5 (path fraction inside the ROI) of the influential profiles |
+| C4 | Ensemble spread at the station unsuited | S12 spread vs error |
+| C5 | Diagonal boost artefacts | boosted minus no_boost increment; boost settings (effective configuration) |
+| C6 | Algorithmic problems | S6 convergence; H1 code version and `has_<change>` flags (for example runs before `c20856e`) |
+| C7 | The style cannot represent the true profile | S11 representation error |
+| C8 | Reference problems | H8 ISR–ionosonde disagreement; ISR time offset; valid and filled gate counts; S7u (error relative to ISR uncertainty) |
+| C9 | Region-specific failure | band-wise S7/S8, S7u |
+| C10 | Geophysical conditions | local time and solar zenith angle at the station; Kp, F10.7 (Section 7) |
 
-V is checked first; a case can be V and one of P, A or U.
+**Step 3: correlation analysis (all rows).**
 
-**Step 3: test candidate causes.** Each cause is tested with characteristics that already exist or are
-proposed below:
+1. **Rank correlations** (Spearman) between each error measure or increment and each characteristic, per
+   style group and condition. Confidence intervals come from the day-block bootstrap (9.2.4).
+2. **Conditional means:** the error binned by each characteristic (for example by tertiles of centre
+   coverage), with intervals. This shows the shape of the dependence, not only its sign.
+3. **Joint analysis:** a regression of each error measure on the characteristics together, per style group,
+   so effects that share causes can be separated. Example: a larger ROI raises both the number of RO
+   profiles and the share of `rec_id 8` profiles. The model is kept small, a few characteristics chosen
+   from steps 1–2, because there are only about 40 hours per run group. Its main output is which
+   characteristics carry independent explanatory power.
+4. **Confounding.** Characteristics that change with the configuration (ROI radius changes coverage;
+   boosting changes increments) are analysed within configuration as well as across, so a configuration
+   effect is not mistaken for a cause, and the reverse.
 
-| # | Candidate cause | Expected class | Evidence (characteristics) |
-|---|---|---|---|
-| C1 | Few or no observations near the centre | P, U | H2, H4/H4a (centre coverage), H7 (nearest tangent distance), H6 (whether profiles reach the F region near the centre) |
-| C2 | One or a few RO profiles with bad TEC (levelling/DCB bias, a bad receiver such as `rec_id 8`) | A | S10 impact attribution (below): RO profiles with large impact pushing away from the ISR; their S4 per-profile TEC residuals; `rec_id`, `occ_type` |
-| C3 | Horizontal gradients or distant RO profiles with large influence | A | S10 for profiles with large H7 distance; H5 (path fraction inside the ROI) of the influential profiles |
-| C4 | Ensemble spread at the station unsuited: too small means no correction possible, too large means over-correction | P, U or A | S12 spread vs error (below) |
-| C5 | Diagonal boost artefacts | A (boosted only) | same case absent or smaller in `no_boost`; boost horizontal scale |
-| C6 | Algorithmic problems: non-convergence, non-finite linearisation, known code bugs | A | S6; H1 code version and `has_<change>` flags, for example runs before the IRI2020 NaN-propagation fix `c20856e` |
-| C7 | The style cannot represent the true profile | P, U | S11 representation error (below); the error stays even with good coverage |
-| C8 | Validation problems | V | ISR time offset, valid gate count, ISR–ionosonde bottomside disagreement |
-| C9 | Region-specific failure (E region or topside) | any | band-wise S7/S8: the error concentrated in one band |
+**Step 4: cases for detailed review.** The examples selected for review are:
 
-**Step 4: aggregate and review.**
+* **consensus outliers (9.2.3):** the analysis NmF2 differs from both ISR and ionosonde by more than
+  0.3 dex, or its hmF2 from both by more than 50 km;
+* the rows least explained by the joint model of step 3 (largest residuals);
+* the largest analysis increments.
 
-1. **Triage table:** one row per case, with its class, the causes whose evidence is present, and the key
-   values. The rules for "evidence present" are thresholds on the characteristics above, set after looking
-   at the control distribution: for example "the centre coverage is below the control's 10th percentile".
-2. **Case–control comparison:** for each characteristic, its distribution in the cases versus the controls
-   (medians, rank test), per configuration group. This shows which causes are systematic, not anecdotal.
-3. **Frequency of causes per configuration,** linking Q7 to Q1–Q3. For example: is the 2,000 km
-   disadvantage at Millstone Hill mostly C1 or mostly C2?
-4. **Manual review** of the largest cases with the per-hour PDFs (profiles plus impact-vector plots).
-5. **Confirmation experiments.** Where the evidence points to specific RO profiles (C2, C3), the hour is
-   re-run without them (leave-out experiment). This needs new assimilation runs and is outside the database;
-   Q7 produces the list of proposed re-runs.
+Each case is reviewed with:
+
+* the per-hour profile PDFs;
+* the impact-vector plots (S10);
+* the S11b misfit of its RO profiles;
+* a short label of where the error comes from. The labels use the noise margins of 9.2.3 (0.05 dex,
+  10 km) to call a change "small":
+  * **P, prior-inherited:** prior error large, increment small;
+  * **A, analysis-induced:** the increment moved the profile away from the reference;
+  * **U, under-corrected:** the increment moved the profile towards the reference, by less than half the
+    prior error;
+  * **V, reference-side:** ISR and ionosonde disagree.
+
+**Step 5: confirmation experiments.** Where the evidence points to specific RO profiles (C2, C3), the hour is
+re-run without them (leave-out experiment). This needs new assimilation runs and is outside the database;
+Q7 produces the list of proposed re-runs.
 
 **Proposed new characteristics needed by Q7** (definitions to be completed with the user, Section 8.0d):
 
@@ -1702,7 +2112,7 @@ staging batches are in the database.
 
 | Phase | Content | Depends on |
 |---|---|---|
-| 0 | Inventory of all run folders on the server; completed registries; `validation.yaml` with canonical files | your review of the registries |
+| 0 | Inventory of all run folders; completed registries (coworkers' completeness check); `validation.yaml` with canonical files; existing npz extracts copied into `<hour>/postproc/npz/`; server `git reflog` exported | your and your coworkers' review of the registries |
 | 1 | Storage move to Parquet part files plus DuckDB; provenance columns; `plan`, `validate`, `compact` subcommands; `--workers` | — |
 | 2 | Tier R reductions (validation-site profiles, RO tangent-point profiles, model TEC per ray); verification against raw | 1 |
 | 3 | `hour_context` extractor (Section 7); re-express `peaks` as Tier M on reductions | 2 |
@@ -1749,14 +2159,28 @@ Initial candidates (to be confirmed as metrics are specified):
 
 Decided (2026-12-01):
 
-* The database lives on the server's local disk and is backed up to the Google Drive by hand.
+* The database lives on the server's local disk and is backed up to the Google Drive by hand (Section 4.6.6).
 * The staging root is an input argument of each post-processing session.
 * The site of a run comes from the label (`MIL`, `TRO`) and is confirmed from the ROI centre.
 * Missing intermediate products are computed from the npz extracts where the raw outputs are gone.
 * Metrics exist at L1 and L2 as well as L3, and L1/L2 values are inherited by L3 rows.
+* Boost settings belong to the `boosted` condition only, through the effective configuration (Section 3.1).
+* The lists of characteristics in Section 8 are complete for now. More will be added as the analysis
+  begins.
+* The npz extracts and all other intermediate products are kept in a `postproc/` subfolder of each hour
+  folder. They are archived with the run folder to network storage after post-processing (Section 4.6.3–4).
+* Outliers are not excluded from statistics. A consensus outlier (NmF2 off by more than 0.3 dex from both ISR
+  and ionosonde, or hmF2 off by more than 50 km from both) only enters T2 and the review cases. "Worse than
+  the prior" is descriptive (T3), not a failure criterion. Causes are investigated by correlating errors
+  with characteristics (Q7).
+* S10, S12, S13 and H8 defined (8.0d.5–9). The ISR calibration is assumed stable; one factor per site and
+  campaign.
+* Reference per quantity: at Millstone Hill (ISR calibration suspected) NmF2 and absolute density are
+  compared with the ionosonde and with an ionosonde-calibrated ISR; shape and hmF2 with the ISR (Section 6).
 
-Open:
+* Staging, archiving and clearing the staging area are done by hand by the team. The tool keeps the
+  "to archive" list and offers an optional archive check. No network or backup paths are stored in its
+  configuration; where a command needs one (`verify-archive`, `backup`), it is given at the time
+  (Section 4.6.4, 4.6.6).
 
-1. Initial lists of L1 and L2 characteristics, and later the L3 metrics (Section 8). You have offered a
-   partial L1/L2 list.
-2. Where the npz extracts for each run are kept, so the tool can be pointed at them (`--npz-root`).
+Open: none at present. New questions are added here as they come up.
