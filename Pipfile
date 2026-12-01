@@ -27,6 +27,9 @@ pyproj = "~=3.6"
 boto3 = "*"
 wget = "*"
 global-land-mask = "*"
+pyarrow = ">=14"
+pyyaml = ">=6.0"
+openpyxl = ">=3.1"
 iri2020 = {editable = true, path = "./iri2020_new"}
 
 [dev-packages]

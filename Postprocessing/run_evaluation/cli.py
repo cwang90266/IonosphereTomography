@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Run evaluation database — command line.
+
+    python -m Postprocessing.run_evaluation.cli <command> --store DB [options]
+
+Commands (see Documentation/Run_Evaluation_Operator_Guide.md):
+  init        create a new database with the default parameters
+  params      show | set NAME=VALUE ... | import FILE | export FILE | diff HASH1 HASH2 | history
+  inventory   scan run folders (hours, conditions, styles, configuration recorded in their files)
+  registry    import FILE(.yaml|.xlsx)... | show | export FILE.yaml | check [WORKBOOK.xlsx]
+  validation  import FILE | show | check
+  plan        list what an extract would compute or skip for the staged runs (writes nothing)
+  extract     process the staged runs and add the results to the database
+  report      coverage per run and extractor
+  table       export the joined results (CSV or .xlsx) with run configuration
+  compact     merge part files (keeps all rows)
+  datadict    write the data dictionary (Markdown) from the extractor declarations
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+if __package__ in (None, ""):                       # allow `python cli.py` as well as `python -m ...`
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    __package__ = "Postprocessing.run_evaluation"
+
+import pandas as pd  # noqa: E402
+import yaml  # noqa: E402
+
+from .config import params as P  # noqa: E402
+from .config.registry import load_registry_files  # noqa: E402
+from .config.validation import check_files, load_validation_file, with_hashes  # noqa: E402
+from .config.registry import dump_yaml  # noqa: E402
+from .engine import Database, compact, extract, inventory, plan, registry_check, report, table  # noqa: E402
+from .extractors import ALL  # noqa: E402
+
+
+def _pd_show(df: pd.DataFrame) -> str:
+    with pd.option_context("display.width", 250, "display.max_rows", 1000, "display.max_colwidth", 60):
+        return df.to_string(index=False) if len(df) else "(none)"
+
+
+def cmd_init(a):
+    db = Database.init(a.store, a.reason)
+    print(f"created database {db.root}; parameters {db.params_hash}")
+
+
+def cmd_params(a):
+    db = Database.open(a.store)
+    schema = P.load_schema()
+    if a.action == "show":
+        cur, dflt = db.params, P.defaults(schema)
+        print(f"parameter set {db.params_hash}")
+        for k in sorted(cur):
+            mark = "" if cur[k] == dflt.get(k) else f"   (default {dflt.get(k)})"
+            print(f"  {k} = {cur[k]}{mark}")
+    elif a.action == "history":
+        print(_pd_show(db.config.history("params")[["extracted_utc", "hash", "previous_hash", "user", "host",
+                                                    "reason"]]))
+    elif a.action == "diff":
+        if len(a.args) != 2:
+            sys.exit("params diff needs two hashes")
+        p1, p2 = (P.validate(db.config.get("params", h)) for h in a.args)
+        for k in sorted(set(p1) | set(p2)):
+            if p1.get(k) != p2.get(k):
+                print(f"  {k}: {p1.get(k)} -> {p2.get(k)}")
+    elif a.action == "export":
+        if len(a.args) != 1:
+            sys.exit("params export needs a file name")
+        Path(a.args[0]).write_text(yaml.safe_dump(db.params, sort_keys=True))
+        print(f"wrote {a.args[0]}")
+    elif a.action in ("set", "import"):
+        if not a.reason:
+            sys.exit(f"params {a.action} needs --reason")
+        new = dict(db.params)
+        if a.action == "set":
+            for item in a.args:
+                if "=" not in item:
+                    sys.exit(f"expected NAME=VALUE, got {item!r}")
+                k, v = item.split("=", 1)
+                new[k] = P.coerce(k, v, schema)
+        else:
+            with open(a.args[0]) as f:
+                new = yaml.safe_load(f) or {}
+        new = P.validate(new, schema)
+        with db.lock(f"params {a.action}", a.break_stale_lock):
+            h, changed = db.config.put("params", new, a.reason, db.session_id)
+        print(f"parameter set {h}" + ("" if changed else " (unchanged)"))
+        if changed:
+            print("run `plan` to see which results are now stale")
+
+
+def cmd_inventory(a):
+    db = Database.open(a.store)
+    df = inventory(db, a.roots, a.full, a.deep, a.break_stale_lock)
+    print(f"[inventory] {len(df)} run folders recorded")
+
+
+def cmd_registry(a):
+    db = Database.open(a.store)
+    if a.action == "show":
+        reg = db.registry
+        print(f"registry {db.config.current_hash('registry')}: {len(reg)} runs")
+        for lab in sorted(reg):
+            print("  " + lab)
+        return
+    if a.action == "export":
+        if len(a.files) != 1:
+            sys.exit("registry export needs one output file (.yaml)")
+        dump_yaml(db.registry, a.files[0], f"# Run registry exported from {db.root} "
+                  f"(version {db.config.current_hash('registry')}). Edit, then `registry import` it.")
+        print(f"wrote {a.files[0]}")
+        return
+    if a.action == "check":
+        out = Path(a.files[0]) if a.files else None
+        issues = registry_check(db, out)
+        if issues.empty:
+            print("registry check: no issues")
+        else:
+            print(_pd_show(issues.groupby("issue").size().rename("count").reset_index()))
+        if out:
+            print(f"wrote {out} (send it to the coworkers completing the registry)")
+        return
+    if not a.reason:
+        sys.exit("registry import needs --reason")
+    reg = load_registry_files(a.files)
+    with db.lock("registry import", a.break_stale_lock):
+        h, changed = db.config.put("registry", reg, a.reason, db.session_id)
+    print(f"registry {h}: {len(reg)} runs" + ("" if changed else " (unchanged)"))
+
+
+def cmd_validation(a):
+    db = Database.open(a.store)
+    if a.action == "show":
+        for s in db.validation.get("stations", []):
+            print(f"  {s['id']:12s} {s['type']:9s} {s['code']:5s} {s['content_hash'][:8]}  {s['path']}")
+        return
+    if a.action == "check":
+        probs = check_files(db.validation)
+        print("all validation files match" if not probs else "\n".join(probs))
+        return
+    if not a.reason:
+        sys.exit("validation import needs --reason")
+    doc = with_hashes(load_validation_file(a.files[0]))
+    with db.lock("validation import", a.break_stale_lock):
+        h, changed = db.config.put("validation", doc, a.reason, db.session_id)
+    print(f"validation list {h}: {len(doc['stations'])} stations" + ("" if changed else " (unchanged)"))
+
+
+def cmd_plan(a):
+    db = Database.open(a.store)
+    df = plan(db, a.results_root, a.extractors, a.runs, a.hours, a.force, a.retry_failed)
+    if df.empty:
+        print("no staged hour folders found")
+        return
+    summary = df.groupby(["extractor", "action"]).size().unstack(fill_value=0)
+    print(_pd_show(summary.reset_index()))
+    if a.details:
+        print(_pd_show(df[df["action"].str.startswith("compute")]))
+
+
+def cmd_extract(a):
+    db = Database.open(a.store)
+    counts = extract(db, a.results_root, a.extractors, a.runs, a.hours, a.force, a.retry_failed,
+                     a.flush_every, a.verbose, a.break_stale_lock)
+    print("[extract] done: " + "; ".join(f"{k} {v}" for k, v in counts.items()))
+
+
+def cmd_report(a):
+    db = Database.open(a.store)
+    df = report(db, a.extractors)
+    print(_pd_show(df))
+    if a.out:
+        df.to_csv(a.out, index=False)
+
+
+def cmd_table(a):
+    db = Database.open(a.store)
+    df, excluded = table(db, a.extractors)
+    out = Path(a.out)
+    if out.suffix.lower() == ".xlsx":
+        df.to_excel(out, index=False)
+    else:
+        df.to_csv(out, index=False)
+    print(f"[table] {len(df)} rows x {df.shape[1]} columns -> {out}")
+    for k, n in excluded.items():
+        if n:
+            print(f"[table] {k}: {n} rows from an older definition left out (run `plan`/`extract` to update)")
+
+
+def cmd_compact(a):
+    db = Database.open(a.store)
+    for t, (n_files, n_rows) in compact(db, a.break_stale_lock).items():
+        print(f"  {t}: {n_files} part file(s) -> 1, {n_rows} rows")
+
+
+def cmd_datadict(a):
+    from .datadict import render
+    Path(a.out).write_text(render())
+    print(f"wrote {a.out}")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name, func, store=True):
+        s = sub.add_parser(name)
+        if store:
+            s.add_argument("--store", required=True, type=Path, help="database folder")
+        s.set_defaults(func=func)
+        return s
+
+    def selection(s, roots=True):
+        if roots:
+            s.add_argument("--results-root", nargs="+", required=True, type=Path,
+                           help="staging folder(s): a run folder, or a folder holding run folders")
+        s.add_argument("--extractors", nargs="*", choices=list(ALL))
+        s.add_argument("--runs", nargs="*", help="only these run labels")
+        s.add_argument("--hours", nargs="*", help="only these hour folders")
+        s.add_argument("--force", action="store_true", help="recompute even if up to date")
+        s.add_argument("--retry-failed", action="store_true", help="recompute hours whose last attempt failed")
+
+    s = add("init", cmd_init)
+    s.add_argument("--reason", default="initial defaults")
+    s = add("params", cmd_params)
+    s.add_argument("action", choices=["show", "set", "import", "export", "diff", "history"])
+    s.add_argument("args", nargs="*")
+    s.add_argument("--reason")
+    s.add_argument("--break-stale-lock", action="store_true")
+    s = add("inventory", cmd_inventory)
+    s.add_argument("--roots", nargs="+", required=True, type=Path,
+                   help="folders holding run folders (e.g. the network archive or the staging area)")
+    s.add_argument("--full", action="store_true", help="list styles in every hour (slower) instead of 3 sample hours")
+    s.add_argument("--deep", action="store_true",
+                   help="also read the headers of the large files (ensemble size, IRI sampling, spline transform); "
+                        "use on local disk, slow on network/Drive mounts")
+    s.add_argument("--break-stale-lock", action="store_true")
+    s = add("registry", cmd_registry)
+    s.add_argument("action", choices=["import", "show", "export", "check"])
+    s.add_argument("files", nargs="*")
+    s.add_argument("--reason")
+    s.add_argument("--break-stale-lock", action="store_true")
+    s = add("validation", cmd_validation)
+    s.add_argument("action", choices=["import", "show", "check"])
+    s.add_argument("files", nargs="*")
+    s.add_argument("--reason")
+    s.add_argument("--break-stale-lock", action="store_true")
+    s = add("plan", cmd_plan)
+    selection(s)
+    s.add_argument("--details", action="store_true", help="list every hour to be computed")
+    s = add("extract", cmd_extract)
+    selection(s)
+    s.add_argument("--flush-every", type=int, default=5, help="write results to disk every N hours")
+    s.add_argument("--verbose", action="store_true")
+    s.add_argument("--break-stale-lock", action="store_true")
+    s = add("report", cmd_report)
+    s.add_argument("--extractors", nargs="*", choices=list(ALL))
+    s.add_argument("--out", type=Path)
+    s = add("table", cmd_table)
+    s.add_argument("--extractors", nargs="*", choices=list(ALL))
+    s.add_argument("--out", required=True)
+    s = add("compact", cmd_compact)
+    s.add_argument("--break-stale-lock", action="store_true")
+    s = add("datadict", cmd_datadict, store=False)
+    s.add_argument("--out", required=True)
+
+    a = p.parse_args(argv)
+    a.func(a)
+
+
+if __name__ == "__main__":
+    main()

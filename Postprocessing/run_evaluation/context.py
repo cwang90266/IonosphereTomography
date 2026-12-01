@@ -1,24 +1,20 @@
-"""Discovery of staged hour folders and the per-hour context shared by all extractors.
+"""Discovery of staged hour folders, and the per-hour context shared by all extractors.
 
-HourContext loads inputs lazily and caches them, so several extractors that need the same expensive
-input (e.g. the decoded forecast/analysis ensemble at the ISR) share one decode.
+``HourContext`` loads inputs lazily and caches them, so extractors that need the same expensive input (for
+example the forecast/analysis ensembles decoded at the ISR station) share one computation.
 """
 from __future__ import annotations
 
 import hashlib
 import re
-import sys
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
-for _p in (REPO, REPO / "Parameterization", REPO / "EDPSamples", REPO / "IRI_Sample_Inputs",
-           REPO / "Spline_Basis", REPO / "Run_Scoring"):
-    if str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+from . import _paths  # noqa: F401  (repository packages on sys.path)
+from .config.validation import validation_id
 
-import pandas as pd  # noqa: E402
+import pandas as pd
 
 HOUR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{8}$")
 CONDITIONS = ("boosted", "no_boost")
@@ -28,11 +24,14 @@ def is_run_tree(d: Path) -> bool:
     return d.is_dir() and any(HOUR_RE.match(c.name) and c.is_dir() for c in d.iterdir())
 
 
-def find_run_trees(roots: list[Path]) -> list[Path]:
-    """Each root may be a run tree itself or hold several run trees side by side."""
+def find_run_trees(roots) -> list[Path]:
+    """Each root is either a run folder itself or a folder holding run folders side by side. Only these two
+    levels are listed: the tool never walks a whole tree (which hangs on network/Drive mounts)."""
     trees = []
     for r in roots:
         r = Path(r)
+        if not r.is_dir():
+            raise FileNotFoundError(f"results root not found: {r}")
         if is_run_tree(r):
             trees.append(r)
         else:
@@ -40,19 +39,30 @@ def find_run_trees(roots: list[Path]) -> list[Path]:
     return trees
 
 
-def hour_dirs(tree: Path, hours: list[str] | None = None) -> list[Path]:
+def hour_dirs(tree: Path, hours=None) -> list[Path]:
     out = sorted(c for c in tree.iterdir() if c.is_dir() and HOUR_RE.match(c.name))
-    return [h for h in out if hours is None or h.name in hours]
+    return [h for h in out if not hours or h.name in hours]
 
 
 @dataclass
 class Shared:
-    """Inputs shared across all hours of a session (loaded once)."""
-    isr: dict = field(default_factory=dict)          # code -> IsrDataset
-    ionosonde: dict = field(default_factory=dict)    # code -> IonosondeDataset
+    """Inputs shared by all hours of one session."""
+    params: dict
     registry: dict = field(default_factory=dict)
-    options: dict = field(default_factory=dict)      # extractor options, e.g. {"peaks.f_top_km": 450}
+    validation: dict = field(default_factory=dict)       # stored validation list (with content hashes)
     center_tolerance_deg: float = 0.5
+    _datasets: dict = field(default_factory=dict)
+
+    def stations(self, kind: str) -> list[dict]:
+        return [s for s in self.validation.get("stations", []) if s["type"] == kind]
+
+    def dataset(self, entry: dict):
+        """Loaded validation dataset for a station entry (loaded once per session)."""
+        if entry["id"] not in self._datasets:
+            from Assimilation_Cycle.isr_comparison import load_ionosonde_dataset, load_isr_dataset
+            loader = load_isr_dataset if entry["type"] == "isr" else load_ionosonde_dataset
+            self._datasets[entry["id"]] = loader(entry["path"])
+        return self._datasets[entry["id"]]
 
 
 class HourContext:
@@ -63,7 +73,12 @@ class HourContext:
         self.hour = self.hour_dir.name
         self.shared = shared
         self.registry_entry = shared.registry.get(self.run_label)
-        self._recon = {}
+        self.used_validation: set[str] = set()       # validation_ids actually used for this hour
+        self._recon: dict = {}
+
+    # ---- parameters ----------------------------------------------------------------------
+    def param(self, name: str):
+        return self.shared.params[name]
 
     # ---- cheap metadata ------------------------------------------------------------------
     @cached_property
@@ -73,7 +88,8 @@ class HourContext:
 
     @cached_property
     def input_signature(self) -> str:
-        """Changes when the hour folder is (re)written: size+mtime of its summary files and condition dirs."""
+        """Changes when the hour folder is (re)written: size and time of its summary files and the
+        number of entries in each condition folder."""
         parts = []
         for name in ("hourly_summary.csv", "mode_timing.csv", *CONDITIONS):
             p = self.hour_dir / name
@@ -100,7 +116,7 @@ class HourContext:
         return p.name[: -len("_edp_samples.nc")] if p else None
 
     def styles(self, condition: str, complete_only: bool = True) -> list[str]:
-        """Styles with a *_parameterized.nc; complete_only also requires saved ensemble batches."""
+        """Styles with a *_parameterized.nc; ``complete_only`` also requires saved ensemble batches."""
         pre = self.prefix(condition)
         if pre is None:
             return []
@@ -122,43 +138,46 @@ class HourContext:
                 return a["center_lat"], a["center_lon"]
         return None, None
 
-    def _match(self, datasets: dict):
+    # ---- validation stations -------------------------------------------------------------
+    def _match(self, kind: str):
+        """(entry, dataset) of the station of this kind at the run's centre, or (None, None)."""
         lat, lon = self.center
         if lat is None:
             return None, None
         tol = self.shared.center_tolerance_deg
-        for code, ds in datasets.items():
+        for entry in self.shared.stations(kind):
+            ds = self.shared.dataset(entry)
             if abs(ds.station.lat - lat) <= tol and abs(ds.station.lon - lon) <= tol:
-                return code, ds
+                return entry, ds
         return None, None
 
     @cached_property
     def isr(self):
-        """(code, IsrDataset) of the ISR at this run's centre, or (None, None)."""
-        return self._match(self.shared.isr)
+        return self._match("isr")
 
     @cached_property
     def ionosonde(self):
-        return self._match(self.shared.ionosonde)
+        return self._match("ionosonde")
+
+    def use_validation(self, entry: dict | None) -> None:
+        if entry is not None:
+            self.used_validation.add(validation_id(entry))
 
     # ---- expensive, cached ---------------------------------------------------------------
     def reconstruction(self, condition: str, style: str):
-        """Forecast/analysis ensembles decoded at the ISR station (or run centre), per batch;
-        Assimilation_Cycle.isr_comparison._build_batch_isr_matches_from_saved, cached."""
+        """Forecast/analysis ensembles decoded at the ISR station (or the run centre), per batch
+        (``Assimilation_Cycle.isr_comparison._build_batch_isr_matches_from_saved``), cached per hour."""
         key = (condition, style)
         if key not in self._recon:
             from Assimilation_Cycle.isr_comparison import _build_batch_isr_matches_from_saved
             from Postprocessing.tabulate_nmf2_hmf2 import _empty_isr_dataset
-            code, isr = self.isr
+            isr_entry, isr = self.isr
+            iono_entry, iono = self.ionosonde
             if isr is not None:
                 lat, lon, ds = isr.station.lat, isr.station.lon, isr
             else:
                 lat, lon = self.center
                 ds = _empty_isr_dataset(lat, lon)
             self._recon[key] = _build_batch_isr_matches_from_saved(
-                self.hour_dir / condition / f"{self.prefix(condition)}_{style}", ds, lat, lon,
-                ionosonde=self.ionosonde[1])
+                self.hour_dir / condition / f"{self.prefix(condition)}_{style}", ds, lat, lon, ionosonde=iono)
         return self._recon[key]
-
-    def option(self, name: str, default):
-        return self.shared.options.get(name, default)

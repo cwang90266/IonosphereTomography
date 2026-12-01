@@ -1,0 +1,31 @@
+# Initial parameter defaults for a NEW database (plan Section 4.5). Used once, by `init`; afterwards the
+# database's own current parameter set is the authority and this file is not consulted.
+# Each entry: default, unit, description, needs_staging (whether changing it requires the run outputs staged
+# again; false = recomputable from the database). Extractors declare which of these they use.
+# Parameters are added here as extractors are implemented (milestones M2-M6).
+
+peaks.e_bottom_km:
+  default: 90.0
+  unit: km
+  description: bottom of the E-peak search range (bottom of the modelling grid)
+  needs_staging: true
+peaks.e_top_km:
+  default: 150.0
+  unit: km
+  description: top of the E-peak search range and bottom of the F-peak search range
+  needs_staging: true
+peaks.f_top_km:
+  default: 450.0
+  unit: km
+  description: top of the F-peak search range (700 km picks night-time topside ISR artefacts at Millstone Hill)
+  needs_staging: true
+peaks.e_valley_top_km:
+  default: 200.0
+  unit: km
+  description: top of the valley searched above an E-peak candidate
+  needs_staging: true
+peaks.e_valley_ratio:
+  default: 1.0
+  unit: ""
+  description: peaks version 1 E-layer criterion (peak >= ratio x valley minimum); replaced by a prominence in version 2
+  needs_staging: true
