@@ -81,3 +81,85 @@ h8.shape_min_peak_fraction:
   unit: ""
   description: the ISR-ionosonde shape difference uses the bottomside gates where the ionosonde density is at least this fraction of its NmF2; 0 = the whole common bottomside (the agreed definition); e.g. 0.3 restricts it to the upper bottomside (diagnosis only)
   needs_staging: false
+
+# ---- hour-level characteristics (milestone M3; plan 4.5, 8.0b) ----
+operator.num_segments:
+  default: 1000
+  unit: ""
+  description: segments per ray in the observation operator (EDPSamples.get_observation_operator; the assimilation's default)
+  needs_staging: true
+coverage.eps_weight:
+  default: 1.0e-9
+  unit: ""
+  description: epsilon_F, barycentric weights at or below this are round-off (H4-H4c)
+  needs_staging: true
+coverage.eps_path_m:
+  default: 1.0e-3
+  unit: m
+  description: epsilon_H, a grid entry counts as observed when the accumulated path length of the rays exceeds this (H4-H4c)
+  needs_staging: true
+geometry.los_num_segments:
+  default: 200
+  unit: ""
+  description: points per ray for the ROI path fraction (H5; as los_within_roi)
+  needs_staging: true
+geometry.ray_endpoint_tol_km:
+  default: 1.0e-6
+  unit: km
+  description: tolerance on the receiver altitude test at the ray end point (H5)
+  needs_staging: true
+h5.profile_mean_cut:
+  default: 0.9
+  unit: ""
+  description: hour summary - share of RO profiles whose mean ROI path fraction is at least this
+  needs_staging: false
+h6.tangent_thresholds_km:
+  default: [100.0, 150.0, 200.0, 300.0]
+  unit: km
+  description: hour summary - number of RO profiles whose lowest tangent altitude is at or below each threshold
+  needs_staging: false
+h7.distance_thresholds_km:
+  default: [250.0, 500.0, 1000.0]
+  unit: km
+  description: hour summary - number of RO profiles whose closest tangent point is within each distance of a reference point
+  needs_staging: false
+h7.bin_km:
+  default: 10.0
+  unit: km
+  description: altitude bins (from the lowest model height) of the per-profile minimum tangent distance, for band re-aggregation
+  needs_staging: true
+summary.percentiles:
+  default: [10.0, 50.0, 90.0]
+  unit: "%"
+  description: percentiles of the hour summaries (the 50th is named median)
+  needs_staging: false
+rank.thresholds:
+  default: [1.0]
+  unit: ""
+  description: H9 - a pattern counts when its noise-scaled singular value is at least this
+  needs_staging: false
+rank.center_radii_km:
+  default: [250.0, 500.0, 1000.0]
+  unit: km
+  description: H9a/H9b - radii of the regions around the ROI centre and each validation station
+  needs_staging: true
+rank.spectrum_rel_floor:
+  default: 1.0e-7
+  unit: ""
+  description: H9 - singular values below this fraction of the largest are not resolved and not stored (counted)
+  needs_staging: true
+context.sza_day_max_deg:
+  default: 85.0
+  unit: deg
+  description: context - day when the solar zenith angle is at most this
+  needs_staging: false
+context.sza_night_min_deg:
+  default: 100.0
+  unit: deg
+  description: context - night when the solar zenith angle is at least this (terminator in between)
+  needs_staging: false
+h1.launch_gap_min:
+  default: 60.0
+  unit: min
+  description: H1 - an hour starting more than this after all earlier hours of the run ended begins a new launch (driver process)
+  needs_staging: false

@@ -12,7 +12,10 @@ An extractor is a module defining:
     NEEDS_DECODE  True if it decodes ensembles (slow); cheap extractors run first
     COLUMNS       {column: (unit, description)} for every column it writes besides the key/bookkeeping ones
     extract(ctx)  -> list of row dicts for one hour folder (ctx: context.HourContext); raise Unavailable(msg)
-                     when a required input does not exist (recorded as status "unavailable", not "error")
+                     when a required input does not exist (recorded as status "unavailable", not "error").
+                     An extractor with detail tables returns {NAME: rows, <detail table>: rows, ...} and
+                     declares them in TABLES = {<detail table>: (description, {column: (unit, description)})};
+                     skip decisions and status use the primary table NAME.
 
 The driver adds the key (run_label, hour) and bookkeeping columns (store.parquet_store.META).
 """
@@ -40,6 +43,9 @@ def check_module(mod, schema: dict) -> None:
     unknown = [p for p in mod.PARAMS if p not in schema]
     if unknown:
         raise TypeError(f"extractor {mod.NAME}: unknown parameters {unknown}")
+    for t, spec in getattr(mod, "TABLES", {}).items():
+        if not (isinstance(spec, tuple) and len(spec) == 2 and isinstance(spec[1], dict)):
+            raise TypeError(f"extractor {mod.NAME}: TABLES[{t!r}] must be (description, columns)")
     bad = [v for v in mod.VALIDATION if v not in ("isr", "ionosonde")]
     if bad:
         raise TypeError(f"extractor {mod.NAME}: unknown validation types {bad}")
@@ -58,4 +64,6 @@ def version_key(mod, params: dict, validation: dict) -> str:
     """VERSION | hash of its parameter values | hash of the validation files of the types it uses."""
     vids = sorted(_vid(s) for s in validation.get("stations", []) if s["type"] in mod.VALIDATION)
     vhash = canonical_hash(vids) if mod.VALIDATION else "-"
-    return f"{mod.VERSION}|p{subset_hash(params, mod.PARAMS)}|v{vhash}"
+    extra = getattr(mod, "DEFINITION_HASH", None)     # e.g. code_changes.yaml for code_version
+    ver = f"{mod.VERSION}" + (f"+{extra}" if extra else "")
+    return f"{ver}|p{subset_hash(params, mod.PARAMS)}|v{vhash}"

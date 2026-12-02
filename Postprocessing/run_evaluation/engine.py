@@ -209,8 +209,12 @@ def extract(db: Database, roots, extractors=None, runs=None, hours=None, force=F
                                 extractor_version=versions[m.NAME], params_hash=db.params_hash,
                                 input_signature=ctx.input_signature, code_commit=commit,
                                 extracted_utc=utc_now(), session_id=db.session_id, host=host)
+                    extra = {}
                     try:
                         out = m.extract(ctx)
+                        if isinstance(out, dict):           # several tables: primary NAME + detail tables
+                            extra = {t: rs for t, rs in out.items() if t != m.NAME}
+                            out = out.get(m.NAME, [])
                         status = "ok" if out else "empty"
                         rows = [dict(meta, status="ok", error="", **r) for r in out] or \
                                [dict(meta, status="empty", error="extractor returned no rows")]
@@ -225,6 +229,9 @@ def extract(db: Database, roots, extractors=None, runs=None, hours=None, force=F
                     for r in rows:
                         r["validation_ids"] = vids
                     buffers[m.NAME].extend(rows)
+                    for t, rs in extra.items():
+                        buffers.setdefault(t, []).extend(
+                            dict(meta, status="ok", error="", validation_ids=vids, **r) for r in rs)
                     counts[m.NAME][status] = counts[m.NAME].get(status, 0) + 1
                     log(f"[extract] ({i}/{len(todo)}) {ctx.run_label}/{ctx.hour} {m.NAME}: {status} "
                         f"[{act.split(':')[1]}], {len(rows)} rows, {time.time() - t0:.0f}s")

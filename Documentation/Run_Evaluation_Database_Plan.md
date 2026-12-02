@@ -301,11 +301,16 @@ Parameters defined so far (defaults confirmed 2026-12-01):
 | `coverage.eps_weight` ($\varepsilon_F$) | $10^{-9}$ | H4–H4c | Yes (raw geometry), unless the nonzero sets are stored |
 | `coverage.eps_path_m` ($\varepsilon_H$) | $10^{-3}$ m | H4–H4c | Yes (raw geometry) |
 | `bands.edges_km` | 150, 450 (bands `E`, `F`, `topside`) | H4a, H4b, H4c, H7 F-band variant | H4a–c: yes; H7: no if per-ray distances are stored (below) |
+| `operator.num_segments` | 1000 (the assimilation's default) | H4, H9 operator | Yes |
+| `h1.launch_gap_min` | 60 min | H1 launches | No |
 | `geometry.los_num_segments` ($N$) | 200 | H5 | Yes |
 | `geometry.ray_endpoint_tol_km` | $10^{-6}$ | H5 | Yes |
 | `h5.profile_mean_cut` | 0.9 | H5 hour summary | No (per-RO table) |
 | `h6.tangent_thresholds_km` | 100, 150, 200, 300 | H6 hour summary | No (per-RO table) |
 | `h7.distance_thresholds_km` | 250, 500, 1000 | H7 hour summary | No (per-RO table) |
+| `h7.bin_km` | 10 km | H7 per-profile minima by tangent-altitude bin | Yes |
+| `rank.thresholds`, `rank.center_radii_km`, `rank.spectrum_rel_floor` | see 8.0b.14 | H9–H9b | see below |
+| `context.sza_day_max_deg`, `context.sza_night_min_deg` | 85°, 100° | context day/terminator/night class | No |
 | `summary.percentiles` | 10, 50, 90 | all hour summaries | No |
 | `rank.thresholds` ($\tilde\tau$) | 1 | H9–H9b | No (spectrum stored) |
 | `rank.center_radii_km` ($R_c$) | 250, 500, 1000 | H9a, H9b | Yes |
@@ -331,8 +336,9 @@ Parameters defined so far (defaults confirmed 2026-12-01):
 
 **Keeping threshold changes cheap.** Threshold and summary parameters act on the per-RO-profile table
 `ro_geometry`, so changing them never needs staging. For the band-dependent H7 variant, `ro_geometry` also
-stores, for each profile and reference point, the minimum distance per altitude bin. The bins are 10 km wide
-from the lowest model height. Band minima for any edges at 10 km multiples then follow from the store.
+stores, for each profile and reference point, the minimum distance per altitude bin. The bins are
+`h7.bin_km` (10 km) wide, at multiples of 10 km (so H5–H7 never need the grid file). Band minima for any edges
+at 10 km multiples then follow from the store.
 Similarly, H4–H4c store per-hour, per-level counts of observed and total nonzero entries (8.0b.2). Any band
 edges at model heights can then be re-aggregated without staging. Only the tolerances and the ray sampling
 remain staging-dependent.
@@ -555,9 +561,15 @@ were checked on 2026-12-01:
    server checkout (`/home/knelson/src/IonosphereTomography`, visible in the saved `hyper_params`).
    * Each update is a merge of `develop` into `server`, usually preceded by a "Pre-update commit" that
      commits the local edits made on the server since the last update.
-   * The library code an hour ran with is the last first-parent `server` commit before the hour's start
-     time. For the two examples above, these are `4bde5b5` (merged 2026-11-22 22:20 UTC) and `d67eb86`
-     (2026-11-27 22:28 UTC).
+   * A driver process keeps the code it loaded when it was **launched**, and it computes hours in parallel
+     (a pool of workers; checked in M3: in the 4,000 km 500 km-boost run, about 18 hours started between
+     06:18 and 06:30 UTC on 29 Nov and later hours started as earlier ones finished). The hours of a run are
+     therefore grouped into **launches**: chains of overlapping hour computations, with a new launch when an
+     hour starts more than `h1.launch_gap_min` (60 min) after all earlier hours ended. The library code of an
+     hour is the last first-parent `server` commit before the start of its launch.
+   * *Correction (M3, 2026-12-01).* The examples first quoted here (`4bde5b5`, `d67eb86`) were derived from
+     end times, not launch starts. For the 4,000 km 500 km-boost run the launch started 2026-11-29 06:18 UTC,
+     36 minutes after `9ba12c3` was merged on the server (05:42 UTC), so that run used `9ba12c3`.
    * The local edits are almost all **driver-script configuration**: ROI, run label and boost scale in
      `run_hourly_*_boost_compare.py`. The pre-update commit that follows a run shows the driver
      configuration that was in effect, which also cross-checks the registry.
@@ -572,13 +584,21 @@ were checked on 2026-12-01:
 
 The L2 extractor `code_version` records per hour:
 
-* the start and end time of the computation;
-* the deployed `server` commit, and the `develop` commit it merged;
+* the start and end time of the computation, and the start, number and size of its launch;
+* the deployed `server` commit at the launch start, and the `develop` commit it merged; also the commit at
+  the hour's own start and end;
 * the fingerprint lower bound;
 * a confidence label:
   * `time+branch`: times and branch agree with the fingerprints;
+  * `ambiguous`: the `server` branch moved between the launch start and the hour's start (code merged
+    during a launch; whether new workers picked it up is unknown);
   * `fingerprint-only`;
   * `inconsistent`: flagged for review.
+
+Hour times: start $= \min(\text{mtime of }$`accepted_ro_observations.nc`$,\ \text{mtime of }$`hourly_summary.csv`$ - \sum$`elapsed_seconds`$)$, end = mtime of `hourly_summary.csv`.
+The changes and fingerprints are listed in `Postprocessing/run_evaluation/config/code_changes.yaml`
+(diagonal boost `35d49b6`, progressive boost `ee9a706`, SPLINE style `16ceafe`, NaN fix `c20856e`); editing it
+makes `code_version` stale.
 
 Two details matter for the analysis:
 
@@ -690,6 +710,16 @@ These are collected once per hour, without decoding.
 * **Validation match:** time difference between the window and the matched ISR or ionosonde profile; ISR
   data quality (number of valid gates, gaps).
 * **Cost:** wall time per condition and style, state size, and number of members and batches.
+
+*Implemented in M3* (extractor `context`, table `context_reference` per reference point): F10.7 (daily,
+81-day, 365-day), daily Ap and the 3-hourly ap of the interval containing the window middle from the run's
+`apf107.dat`, with its Kp equivalent (standard ap–Kp table); the IRI sampling ranges and `nSample`; per
+reference point the local solar time and solar zenith angle at the window middle (NOAA approximation), the
+class `day` (SZA ≤ 85°), `night` (SZA ≥ 100°) or `terminator`, and the prior spread: median over the F-band
+(and E-band) levels of the standard deviation over the samples of $\log_{10}$ Ne, and the median and spread
+of the samples' F-band maximum and its height. Observation composition (receivers, occultation types) is in
+`counts`; wall time and state size per style are in `status`; the validation-match quantities are part of
+S7 (M5).
 
 ## 8. Metric catalogue (L1, L2, L3) — to be completed incrementally
 
@@ -818,12 +848,13 @@ A band $B = [z_{\mathrm{lo}}, z_{\mathrm{hi}})$ selects the column levels $M_B =
 
 $$F^{B}_{c,\mathrm{sum}} = \sum_{m \in M_B} F_c(h_m), \qquad N^{B}_c = \mathrm{nz}_{\varepsilon_F}\!\left(F^{B}_{c,\mathrm{sum}}\right), \qquad C^{J,B}_{c} = 100 \cdot \frac{|\,N^{B}_c \cap N^{J}_{\mathrm{obs}}\,|}{|\,N^{B}_c\,|}.$$
 
-Bands are configurable options. The modelling grid spans $h_1 = 90$ km to $h_K = 900$ km, so the defaults
-partition it into three bands:
+Bands are configurable options. The defaults partition the modelling grid into three bands. *M3 finding:*
+the grid of the runs checked so far (`edp_samples.nc`, 4,000 km run) has 85 levels from $h_1 = 60$ km to
+$h_K = 900$ km in 10 km steps, not 90–900 km, so `E` starts at 60 km.
 
 | Band | Range (km) |
 |---|---|
-| `E` | $[h_1, 150) = [90, 150)$ |
+| `E` | $[h_1, 150)$ (60–150 km on the current grid) |
 | `F` | $[150, 450)$ |
 | `topside` | $[450, h_K]$ |
 
@@ -1146,7 +1177,13 @@ second station.
   (`rank.spectrum_rel_floor`) and the count of the rest. This is far below any threshold of interest:
   with $\sigma = 5$ TECU, $\tilde s_i \ge 1$ means $\hat s_i \ge 5$ TECU.
 * **Cost.** For the 4,000 km example hour, $n_{\mathrm{RO}} = 10{,}699$. The dense Gram matrix is about
-  0.9 GB, and the eigenvalues take about 1–2 minutes. The region matrices are smaller (about 40 vertices,
+  0.9 GB, and the eigenvalues take about 1–2 minutes. *Measured in M3:* 41 s for all H9 regions, 20 s to
+  build the sparse operator (2.1 million nonzeros), peak memory 3.1 GB. Building the operator with the
+  assimilation's integrator unchanged took 16 minutes: its triangle search escalates to a brute-force scan
+  for every segment outside the mesh. The extractor substitutes an equivalent search
+  (`geometry.fast_find_containing_triangles`: same coordinates, containment test and weights; the
+  nearest-centroid containing triangle chosen directly) and the operator is bit-identical to the
+  original (checked on 268 rays of the example hour and on random points, 46 % outside the mesh). The region matrices are smaller (about 40 vertices,
   times $K$ levels, at 1,000 km). With RO and RO+IGS and up to three stations, about 20 spectra per hour.
   When no IGS rays were assimilated, the `_all` values are copied from `_ro`, not recomputed.
 * **Storage.**
@@ -1165,6 +1202,22 @@ second station.
   * For a station-centred run, H9b equals H9a for that station.
   * On the example hour, the leading 50 singular values agree with `scipy.sparse.linalg.svds` to $10^{-6}$
     relative.
+
+#### 8.0b.15 First results (M3 acceptance, 27 Aug 2025 14 UT, PowerLaw2 spline runs, 500 km boost scale)
+
+Observation error 5 TECU (assumed for the 3,000 and 4,000 km runs, not yet registered).
+
+| ROI | RO profiles / rays | profiles within 250 / 500 / 1,000 km of the centre | centre coverage (E / F / topside) | rank, whole grid | rank / DFS, centre 250 km | 500 km | 1,000 km |
+|---|---|---|---|---|---|---|---|
+| 2,000 km | 30 / 4,352 | 6 / 9 / 18 | 87.5 % (67 / 100 / 83) | 533 | 22 / 28.8 | 71 / 85.8 | 235 / 250.3 |
+| 3,000 km | 50 / 7,704 | 6 / 9 / 18 | 90.2 % (93 / 100 / 83) | 1,110 | 20 / 27.1 | 66 / 83.0 | 224 / 247.8 |
+| 4,000 km | 65 / 10,699 | 6 / 9 / 18 | 89.4 % (93 / 100 / 82) | 1,751 | 19 / 26.3 | 65 / 81.1 | 219 / 244.7 |
+
+In this hour the larger ROI more than triples the information over the whole grid but adds none in the
+centre region: the profiles near the centre are the same, and the rank and DFS of the centre regions even
+decrease slightly (fewer rays cross the centre region in the larger-ROI runs: 927, 855 and 798 within
+250 km). Code versions: the 2,000 and 3,000 km runs were launched with `4bde5b5`, the 4,000 km run with
+`9ba12c3`; all include the NaN fix `c20856e`.
 
 ### 8.0c L3 (hour × condition × style) characteristics — requested
 
@@ -2477,7 +2530,7 @@ Each milestone lists what is built, how it is tested, and the acceptance check o
 | **M0 Foundations** | Parquet store with lock and compaction; configuration stored in the database (parameters, logs, `params` commands); CLI skeleton with `init`, `plan`, `extract`, `report`, `table`; the existing `status` and `peaks` moved over; import of the existing CSV results | Unit tests: append, latest-row-wins, interruption and resume, lock, parameter change making rows stale. Acceptance: re-extracting 2 staged hours reproduces the current `status`/`peaks` values exactly; a second run does nothing; a parameter change re-extracts exactly the dependent rows. |
 | **M1 Runs and registry** | `inventory`; registry import, `validate` against run metadata, `registry check` sheet for coworkers; effective configuration per (run, condition) | Acceptance: inventory of the Drive runs; check sheet listing the 10 TECU and 3,000/4,000 km spline runs as unregistered, and the known TODO values; boost settings null for `no_boost`. **The sheet goes to the coworkers at this point**, so registry completion runs in parallel with M2–M6. |
 | **M2 Validation data** | `validation.yaml` import and hashing; ISR and ionosonde loaders; filled-gate detection; uncertainty $u_g$; calibration factor and H8 | Unit tests on synthetic profiles with known fills. Acceptance on the Millstone Hill file: about 1,346 filled cells detected; relative-σ table of 8.0d.1 reproduced; $c_h$ series and its spread reported, so the "stable calibration" assumption is checked on real data at this stage. **Done 2026-12-01:** 1,346 detected (equal to the file's count); table reproduced exactly; MIL $c = 1.31$, IQR 0.035 dex; Tromsø checked too (8.0d.9). |
-| **M3 Hour-level characteristics** | H1 code version (file times, `server` branch history, fingerprints); H2–H3; H4–H4c coverage; H5–H7 ray geometry; H9–H9b effective rank and DFS (spectra stored); context of Section 7 | Unit tests: coverage on a small synthetic mesh with known rays, including centre on a vertex, on an edge and inside a triangle; band recombination; H9 on synthetic operators with known singular values, $\sigma$ scaling, and the bounds of 8.0b.14. Acceptance on 4,000 km, 27 Aug 14 UT: 65 profiles / 10,699 rays; tangent altitudes within $3\times10^{-5}$ km of the saved ones; 47 rays below 0.65; the code commits quoted in Section 5.1 (`4bde5b5`, `d67eb86`) reproduced; `edp_samples.nc` confirmed unboosted; leading singular values agree with `svds`; H9/H9a reported for the 2,000, 3,000 and 4,000 km runs at that hour. |
+| **M3 Hour-level characteristics** | H1 code version (file times, `server` branch history, fingerprints); H2–H3; H4–H4c coverage; H5–H7 ray geometry; H9–H9b effective rank and DFS (spectra stored); context of Section 7 | Unit tests: coverage on a small synthetic mesh with known rays, including centre on a vertex, on an edge and inside a triangle; band recombination; H9 on synthetic operators with known singular values, $\sigma$ scaling, and the bounds of 8.0b.14. Acceptance on 4,000 km, 27 Aug 14 UT: 65 profiles / 10,699 rays; tangent altitudes within $3\times10^{-5}$ km of the saved ones; 47 rays below 0.65; the code commits quoted in Section 5.1 (`4bde5b5`, `d67eb86`) reproduced; `edp_samples.nc` confirmed unboosted; leading singular values agree with `svds`; H9/H9a reported for the 2,000, 3,000 and 4,000 km runs at that hour. **Done 2026-12-01:** all reproduced (65 / 10,699; 3.1e-5 km; 47 rays; the commits corrected to launch starts, 5.1); hour `edp_samples.nc` identical to the `no_boost` samples, `boosted` 4 % wider; `svds` agreement 5e-8; results in 8.0b.15. |
 | **M4 Intermediate products and archiving support** | Tier R from raw outputs and from npz; `<hour>/postproc/` with manifest; database mirror; `verify-postproc`; "to archive" list; `verify-archive`, `mark-archived` | Acceptance: where both exist (one batch per hour), raw and npz products agree, and match the run's `dual_isr_errors.csv` to rounding (the npz QC already showed ~1e-12); manifest checksums verified after a copy; a modified file is detected. |
 | **M5 Core style-level characteristics** | S1; S6 from saved values or the plot reader; S2–S5; S7, S7u, S8; S9 peaks version 2 | Unit tests: peak rules on synthetic profiles (clear E layer, no layer giving `max_in_range`, edge maximum giving missing F2); relative TEC floor; shape normalisation. Acceptance: S9 forecast/analysis F2 values equal `tabulate_nmf2_hmf2.py` where the definitions agree; S7 analysis errors reproduce `pooled_rmse.csv`; the plot reader agrees with saved convergence once Phase 7 runs exist. |
 | **M6 Diagnostic characteristics** | S10 impact attribution; S12; S13; S11; S11b (on demand) | Unit tests: S10 closure exact for a decomposition that adds up; S11b on a synthetic hour with one RO profile given a 5 TECU bias — that profile must be the one flagged; S13 on a field with planted negative and wavy columns. Acceptance: S10 on real hours with `closure` reported; S11 ≤ A1 in most rows; S13 matches the earlier `field_stats` where the definitions coincide. |

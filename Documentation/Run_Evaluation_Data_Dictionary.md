@@ -1,7 +1,8 @@
 # Run evaluation database — data dictionary
 
 Generated from the extractor declarations by `cli datadict`; do not edit by hand. Definitions are
-in `Documentation/Run_Evaluation_Database_Plan.md` (Sections 8–9).
+in `Documentation/Run_Evaluation_Database_Plan.md` (Sections 5, 7, 8–9). A `*` or `<...>` in a column
+name stands for a family of columns (e.g. `_median`, `_p90`; one per band or threshold).
 
 ## Columns present in every table
 
@@ -40,6 +41,239 @@ run status, observation counts, state size and wall time per condition and style
 | `initial_edp_source` |  | source of the initial EDP samples |
 | `boost_amplitude` |  | diagonal boost amplitude recorded by the run for this condition |
 | `boost_log_space` |  | whether the boost was applied in log space |
+
+## Table `code_version` (level L2, version 1)
+
+H1: computation time of the hour, deployed server commit, fingerprint lower bound, has_<change> flags
+
+Parameters: `h1.launch_gap_min` (default 60.0 min).
+
+| Column | Unit | Description |
+|---|---|---|
+| `computed_start_utc` | UTC | start of the hour's computation: min(mtime of accepted_ro_observations.nc, end - sum of elapsed_seconds) |
+| `launch_start_utc` | UTC | start of the launch (chain of overlapping hour computations) the hour belongs to |
+| `launch_index` |  | 0-based launch number within the run, in time order |
+| `launch_n_hours` |  | hours computed in that launch |
+| `server_commit_at_hour_start` |  | deployed commit at the hour's own start |
+| `computed_end_utc` | UTC | end of the computation: mtime of hourly_summary.csv |
+| `elapsed_seconds_total` | s | sum of elapsed_seconds over the conditions (hourly_summary.csv) |
+| `server_commit` |  | last first-parent commit of the server branch before the launch start (the code the process loaded) |
+| `server_commit_utc` | UTC | commit time of server_commit |
+| `develop_commit` |  | the develop commit server_commit merged (its second parent), if it is a merge |
+| `server_commit_at_end` |  | deployed commit at the end of the computation |
+| `deployment_during_hour` |  | true if the server branch moved between the launch start and the hour's end |
+| `fingerprints_present` |  | JSON list of the output fingerprints found |
+| `fingerprint_lower_bound` |  | newest commit among the fingerprints present (the code is at least this new) |
+| `confidence` |  | time+branch \| ambiguous (commit at launch != at hour start) \| fingerprint-only \| inconsistent (plan 5.1) |
+| `code_changes_hash` |  | hash of config/code_changes.yaml used |
+| `has_diagonal_boost` |  | the hour's code includes 35d49b6: diagonal covariance boosting of the IRI ensemble |
+| `has_progressive_boost` |  | the hour's code includes ee9a706: altitude-tapered (progressive) diagonal boosting |
+| `has_spline_style` |  | the hour's code includes 16ceafe: SPLINE parameterization style with optimized knots |
+| `has_boost_nan_fix` |  | the hour's code includes c20856e: fix of NaN propagation from IRI2020 sentinel densities in the diagonal boost |
+
+## Table `counts` (level L2, version 1)
+
+H2-H3: RO profiles and TEC rays assimilated in the hour (RO, IGS), and the RO set's composition
+
+| Column | Unit | Description |
+|---|---|---|
+| `n_ro_profiles` |  | H2: RO profiles assimilated in the hour (accepted_ro_observations.nc) |
+| `n_tec_ro` |  | H3: RO TEC rays assimilated |
+| `n_tec_igs` |  | H3: ground (IGS) TEC rays assimilated (0 when none) |
+| `n_tec` |  | H3: n_tec_ro + n_tec_igs |
+| `n_igs_arcs` |  | IGS receiver-satellite arcs (0 when none) |
+| `summary_consistent` |  | true if hourly_summary.csv n_ro_profiles and n_tec_rays agree with the files for every condition |
+| `summary_message` |  | the disagreements, if any |
+| `ro_by_occ_type` |  | JSON {occ_type: number of RO profiles} |
+| `ro_by_rec_id` |  | JSON {rec_id: number of RO profiles} |
+| `ro_by_obs_source` |  | JSON {obs_source: number of RO profiles} |
+| `n_receivers` |  | distinct RO receivers (rec_id) |
+| `max_receiver_share` |  | largest share of the RO profiles from one receiver |
+| `max_receiver` |  | that receiver |
+
+## Table `ray_geometry` (level L2, version 1)
+
+H5-H7 hour summaries: ROI path fraction, lowest tangent altitude, tangent check
+
+Parameters: `geometry.los_num_segments` (default 200), `geometry.ray_endpoint_tol_km` (default 1e-06 km), `h5.profile_mean_cut` (default 0.9), `h6.tangent_thresholds_km` (default [100.0, 150.0, 200.0, 300.0] km), `h7.distance_thresholds_km` (default [250.0, 500.0, 1000.0] km), `h7.bin_km` (default 10.0 km), `bands.edges_km` (default [150.0, 450.0] km), `summary.percentiles` (default [10.0, 50.0, 90.0] %).
+
+| Column | Unit | Description |
+|---|---|---|
+| `roi_path_fraction_ro_*` |  | H5 over all RO rays (n, min, p10, median, mean, p90, max) |
+| `roi_path_fraction_all_*` |  | H5 over RO and IGS rays (n, min, p10, median, mean, p90, max); equal to _ro when no IGS |
+| `roi_path_fraction_ro_full_share` |  | share of RO rays whose path below the LEO lies entirely in the ROI |
+| `ro_profiles_mean_fraction_ge_cut_share` |  | share of RO profiles whose mean path fraction >= h5.profile_mean_cut |
+| `lowest_tangent_alt_km_*` | km | H6 over the RO profiles (n, min, p10, median, mean, p90, max) |
+| `n_profiles_tangent_le_<z>km` |  | RO profiles whose lowest tangent altitude <= z (h6.tangent_thresholds_km) |
+| `tangent_check_max_abs_km` | km | max \|recomputed - saved tangent_alt_km\| over the RO rays |
+
+### Detail table `ray_geometry_reference` (written by `ray_geometry`)
+
+H7 hour summaries per reference point (ROI centre, validation stations in the ROI)
+
+| Column | Unit | Description |
+|---|---|---|
+| `reference` |  | center or station code |
+| `ref_lat` | deg |  |
+| `ref_lon` | deg |  |
+| `tangent_distance_km_*` | km | H7 D_o(q) over the RO profiles (n, min, p10, median, mean, p90, max); the min is the nearest profile |
+| `n_profiles_within_<d>km` |  | RO profiles with D_o(q) <= d (h7.distance_thresholds_km) |
+| `tangent_distance_F_km_*` | km | D^F_o(q): tangent points in the F band only (n, min, p10, median, mean, p90, max) |
+
+### Detail table `ro_geometry` (written by `ray_geometry`)
+
+H5-H6 per RO profile
+
+| Column | Unit | Description |
+|---|---|---|
+| `obs_label` |  | RO profile label |
+| `rec_id` |  |  |
+| `occ_type` |  |  |
+| `obs_source` |  |  |
+| `n_rays` |  | assimilated rays |
+| `roi_path_fraction_*` |  | H5 over the profile's rays (n, min, p10, median, mean, p90, max) |
+| `lowest_tangent_alt_km` | km | H6 z_min over the assimilated rays |
+| `tangent_check_max_abs_km` | km | max \|recomputed - saved tangent altitude\| of the profile |
+
+### Detail table `ro_reference_distance` (written by `ray_geometry`)
+
+H7 per RO profile and reference point
+
+| Column | Unit | Description |
+|---|---|---|
+| `obs_label` |  | RO profile label |
+| `reference` |  | center or station code |
+| `tangent_distance_km` | km | D_o(q): closest great-circle distance of the profile's tangent points |
+| `tangent_alt_at_min_km` | km | tangent altitude of the closest ray |
+| `tangent_distance_F_km` | km | the same over rays with tangent altitude in the F band |
+| `tecmax_tangent_distance_km` | km | distance of the product's TEC-maximum tangent point (extra_lat/lon_tecmax_tangent) |
+| `min_distance_by_bin_km` |  | JSON {bin bottom km: min distance km} per h7.bin_km tangent-altitude bin (bins at multiples of h7.bin_km) |
+
+### Detail table `igs_geometry` (written by `ray_geometry`)
+
+H5 per IGS receiver-satellite arc
+
+| Column | Unit | Description |
+|---|---|---|
+| `obs_label` |  | arc label |
+| `rec_id` |  |  |
+| `n_rays` |  |  |
+| `roi_path_fraction_*` |  | H5 over the arc's rays (n, min, p10, median, mean, p90, max) |
+
+## Table `context` (level L2, version 1)
+
+Context: F10.7, ap/Kp, IRI sampling ranges; per reference point solar time, zenith angle and prior spread
+
+Parameters: `context.sza_day_max_deg` (default 85.0 deg), `context.sza_night_min_deg` (default 100.0 deg), `bands.edges_km` (default [150.0, 450.0] km), `coverage.eps_weight` (default 1e-09).
+
+Validation data: isr, ionosonde.
+
+| Column | Unit | Description |
+|---|---|---|
+| `window_mid_utc` | UTC | middle of the assimilation window |
+| `f107` | sfu | daily F10.7 (apf107.dat of the run) |
+| `f107_81` | sfu | 81-day mean F10.7 |
+| `f107_365` | sfu | 365-day mean F10.7 |
+| `Ap_daily` |  | daily Ap |
+| `ap_3h` |  | 3-hourly ap of the interval containing the window middle |
+| `kp_3h` |  | Kp equivalent of ap_3h (standard ap-Kp table, nearest lower step) |
+| `<range>` |  | IRI sampling ranges (attributes of edp_samples.nc: hour, ap, f107, ig, rz) and nSample |
+
+### Detail table `context_reference` (written by `context`)
+
+Context per reference point (ROI centre, validation stations in the ROI)
+
+| Column | Unit | Description |
+|---|---|---|
+| `reference` |  | center or station code |
+| `ref_lat` | deg |  |
+| `ref_lon` | deg |  |
+| `solar_local_time_h` | h | local solar time at the window middle |
+| `sza_deg` | deg | solar zenith angle at the window middle |
+| `light_class` |  | day (SZA <= context.sza_day_max_deg), night (>= context.sza_night_min_deg) or terminator |
+| `prior_log_std_F_median_dex` | dex | median over F-band levels of the std (over IRI samples) of log10 Ne |
+| `prior_log_std_E_median_dex` | dex | the same over E-band levels |
+| `prior_NmF2_median` | m-3 | median over samples of the F-band maximum |
+| `prior_log_NmF2_std_dex` | dex | std over samples of log10 of the F-band maximum |
+| `prior_hmF2_median_km` | km | median over samples of the height of the F-band maximum |
+| `message` |  |  |
+
+## Table `coverage` (level L2, version 1)
+
+H4-H4c: coverage of the ROI-centre and validation-station columns, overall and per band
+
+Parameters: `operator.num_segments` (default 1000), `coverage.eps_weight` (default 1e-09), `coverage.eps_path_m` (default 0.001 m), `bands.edges_km` (default [150.0, 450.0] km).
+
+Validation data: isr, ionosonde.
+
+| Column | Unit | Description |
+|---|---|---|
+| `reference` |  | center (H4) or a validation station code inside the ROI (H4b) |
+| `obs_set` |  | ro (RO rays) or all (RO and IGS rays) |
+| `ref_lat` | deg |  |
+| `ref_lon` | deg |  |
+| `n_vertices` |  | \|V_p\|: vertices carrying interpolation weight (1 vertex, 2 edge, 3 triangle interior) |
+| `n_entries` |  | \|N_p\| = K \|V_p\| |
+| `coverage_pct` | % | H4/H4b: share of the column's grid entries crossed by at least one ray |
+| `weighted_coverage_pct` | % | H4c: share of the column's interpolation weight on observed entries |
+| `coverage_<band>_pct` | % | H4a: coverage restricted to the band (E, F, topside; bands.edges_km) |
+| `weighted_coverage_<band>_pct` | % | H4c per band |
+| `message` |  | e.g. reference outside the mesh |
+
+### Detail table `coverage_levels` (written by `coverage`)
+
+H4 per-level counts (re-aggregation of bands without staging)
+
+| Column | Unit | Description |
+|---|---|---|
+| `reference` |  |  |
+| `obs_set` |  |  |
+| `level` |  | 0-based model level k |
+| `alt_km` | km | h_k |
+| `n_entries` |  | \|N_{p,k}\| |
+| `n_observed` |  | \|N_{p,k} ∩ N_obs\| |
+| `weight_total` |  | sum of g_v(p) over N_{p,k} |
+| `weight_observed` |  | the same over observed entries |
+
+## Table `hour_rank` (level L2, version 1)
+
+H9-H9b: effective rank and DFS of the noise-scaled observation operator (whole grid, centre and station regions)
+
+Parameters: `operator.num_segments` (default 1000), `rank.thresholds` (default [1.0]), `rank.center_radii_km` (default [250.0, 500.0, 1000.0] km), `rank.spectrum_rel_floor` (default 1e-07).
+
+Validation data: isr, ionosonde.
+
+| Column | Unit | Description |
+|---|---|---|
+| `region` |  | roi (whole grid, H9), center (H9a) or a validation station code (H9b) |
+| `radius_km` | km | region radius R_c (empty for roi) |
+| `obs_set` |  | ro or all |
+| `n_rows` |  | n_J, rays of the set |
+| `n_rows_nonzero` |  | rays crossing the region |
+| `n_cols` |  | \|A\|, grid entries of the region (K x vertices) |
+| `n_cols_active` |  | entries with nonzero prior spread |
+| `n_vertices` |  | \|V_A\|, mesh vertices within R_c |
+| `disk_in_mesh_frac` |  | share of the region's disk area inside the mesh |
+| `sigma_tecu` | TECU | observation error used (registry obs_sigma_tecu, else the folder name) |
+| `sigma_source` |  | registry \| folder name \| unknown |
+| `sv1_tecu` | TECU | largest singular value of H_J S |
+| `sv1` |  | largest noise-scaled singular value (sv1_tecu / sigma) |
+| `rank_ge_<t>` |  | number of noise-scaled singular values >= t (rank.thresholds) |
+| `dfs` |  | degrees of freedom for signal, sum s^2/(1+s^2) |
+| `n_sv_stored` |  | singular values stored (>= rank.spectrum_rel_floor x sv1_tecu) |
+| `n_sv_below_floor` |  | singular values below the floor (not resolved, not stored) |
+| `message` |  |  |
+
+### Detail table `hour_spectrum` (written by `hour_rank`)
+
+H9 spectra: singular values of H_J S (TECU), per region
+
+| Column | Unit | Description |
+|---|---|---|
+| `region` |  |  |
+| `radius_km` | km |  |
+| `obs_set` |  |  |
+| `singular_values_tecu` | TECU | descending list of hat s_i >= the floor |
 
 ## Table `peaks` (level L3, version 1)
 
@@ -186,3 +420,19 @@ H8 per station and calibration period
 | `h8.ref_disagree_dex` | 0.15 | dex | no | ref_disagree when the bottomside rms log difference of calibrated ISR and ionosonde exceeds this |
 | `h8.ref_disagree_hmf2_km` | 20.0 | km | no | ref_disagree when |hmF2 ISR - hmF2 ionosonde| exceeds this |
 | `h8.shape_min_peak_fraction` | 0.0 |  | no | the ISR-ionosonde shape difference uses the bottomside gates where the ionosonde density is at least this fraction of its NmF2; 0 = the whole common bottomside (the agreed definition); e.g. 0.3 restricts it to the upper bottomside (diagnosis only) |
+| `operator.num_segments` | 1000 |  | yes | segments per ray in the observation operator (EDPSamples.get_observation_operator; the assimilation's default) |
+| `coverage.eps_weight` | 1e-09 |  | yes | epsilon_F, barycentric weights at or below this are round-off (H4-H4c) |
+| `coverage.eps_path_m` | 0.001 | m | yes | epsilon_H, a grid entry counts as observed when the accumulated path length of the rays exceeds this (H4-H4c) |
+| `geometry.los_num_segments` | 200 |  | yes | points per ray for the ROI path fraction (H5; as los_within_roi) |
+| `geometry.ray_endpoint_tol_km` | 1e-06 | km | yes | tolerance on the receiver altitude test at the ray end point (H5) |
+| `h5.profile_mean_cut` | 0.9 |  | no | hour summary - share of RO profiles whose mean ROI path fraction is at least this |
+| `h6.tangent_thresholds_km` | [100.0, 150.0, 200.0, 300.0] | km | no | hour summary - number of RO profiles whose lowest tangent altitude is at or below each threshold |
+| `h7.distance_thresholds_km` | [250.0, 500.0, 1000.0] | km | no | hour summary - number of RO profiles whose closest tangent point is within each distance of a reference point |
+| `h7.bin_km` | 10.0 | km | yes | altitude bins (from the lowest model height) of the per-profile minimum tangent distance, for band re-aggregation |
+| `summary.percentiles` | [10.0, 50.0, 90.0] | % | no | percentiles of the hour summaries (the 50th is named median) |
+| `rank.thresholds` | [1.0] |  | no | H9 - a pattern counts when its noise-scaled singular value is at least this |
+| `rank.center_radii_km` | [250.0, 500.0, 1000.0] | km | yes | H9a/H9b - radii of the regions around the ROI centre and each validation station |
+| `rank.spectrum_rel_floor` | 1e-07 |  | yes | H9 - singular values below this fraction of the largest are not resolved and not stored (counted) |
+| `context.sza_day_max_deg` | 85.0 | deg | no | context - day when the solar zenith angle is at most this |
+| `context.sza_night_min_deg` | 100.0 | deg | no | context - night when the solar zenith angle is at least this (terminator in between) |
+| `h1.launch_gap_min` | 60.0 | min | no | H1 - an hour starting more than this after all earlier hours of the run ended begins a new launch (driver process) |

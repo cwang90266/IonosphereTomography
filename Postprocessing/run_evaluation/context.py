@@ -56,6 +56,22 @@ class Shared:
     def stations(self, kind: str) -> list[dict]:
         return [s for s in self.validation.get("stations", []) if s["type"] == kind]
 
+    def station_points(self) -> list[dict]:
+        """[{code, type, id, lat, lon}] of all validation stations (coordinates read once per session)."""
+        if "_points" not in self._datasets:
+            from .config.validation import station_coords
+            self._datasets["_points"] = station_coords(self.validation)
+        return self._datasets["_points"]
+
+    def obs_sigma(self, run_label: str) -> tuple[float | None, str]:
+        """(observation error sigma in TECU, source): the registry value, else the folder-name suggestion."""
+        v = (self.registry.get(run_label) or {}).get("obs_sigma_tecu")
+        if v is not None:
+            return float(v), "registry"
+        from .inventory import label_suggestions
+        v = label_suggestions(run_label).get("obs_sigma_tecu")
+        return (float(v), "folder name") if v is not None else (None, "unknown")
+
     def dataset(self, entry: dict):
         """Loaded validation dataset for a station entry (loaded once per session)."""
         if entry["id"] not in self._datasets:
@@ -164,6 +180,13 @@ class HourContext:
             self.used_validation.add(validation_id(entry))
 
     # ---- expensive, cached ---------------------------------------------------------------
+    @cached_property
+    def geometry(self):
+        """Rays, grid, sparse operator and prior spread of the hour (geometry.HourGeometry), shared by the
+        hour-level extractors."""
+        from .geometry import HourGeometry
+        return HourGeometry(self)
+
     def reconstruction(self, condition: str, style: str):
         """Forecast/analysis ensembles decoded at the ISR station (or the run centre), per batch
         (``Assimilation_Cycle.isr_comparison._build_batch_isr_matches_from_saved``), cached per hour."""

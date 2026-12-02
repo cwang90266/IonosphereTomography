@@ -33,7 +33,8 @@ def _table(rows) -> list[str]:
 def render() -> str:
     lines = ["# Run evaluation database — data dictionary", "",
              "Generated from the extractor declarations by `cli datadict`; do not edit by hand. Definitions are",
-             "in `Documentation/Run_Evaluation_Database_Plan.md` (Sections 8–9).", "",
+             "in `Documentation/Run_Evaluation_Database_Plan.md` (Sections 5, 7, 8–9). A `*` or `<...>` in a column",
+             "name stands for a family of columns (e.g. `_median`, `_p90`; one per band or threshold).", "",
              "## Columns present in every table", ""]
     lines += _table(META_DOC.items())
     schema = load_schema()
@@ -47,6 +48,9 @@ def render() -> str:
         if m.VALIDATION:
             lines += ["Validation data: " + ", ".join(m.VALIDATION) + ".", ""]
         lines += _table(m.COLUMNS.items())
+        for t, (desc, cols) in getattr(m, "TABLES", {}).items():
+            lines += ["", f"### Detail table `{t}` (written by `{m.NAME}`)", "", desc, ""]
+            lines += _table(cols.items())
     from . import validation_data as V
     lines += ["", f"## Validation-level tables (version {V.VERSION})", "",
               "Computed from the validation files alone (`validation derive`; automatically after `validation import`",

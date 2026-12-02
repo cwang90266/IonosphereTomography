@@ -1,6 +1,6 @@
 # Run evaluation — operator's guide
 
-For the people running the post-processing on the server. It covers what exists so far (milestones M0–M2) and
+For the people running the post-processing on the server. It covers what exists so far (milestones M0–M3) and
 grows with each milestone; the full cycle with archiving support is completed in M7. Background and
 definitions: `Documentation/Run_Evaluation_Database_Plan.md` (Section 4.6 describes the concept of
 operations).
@@ -93,6 +93,14 @@ python -m Postprocessing.run_evaluation.cli registry check registry_check_<date>
 5. (From M4 on: archive the staged folders back before deleting them — see the plan, Section 4.6.4.)
 
 `--runs RUN ...` and `--hours HOUR ...` restrict any of these to part of the staged data.
+
+**What one hour costs** (4,000 km run, local disk): about 1 minute for the hour-level extractors
+(`code_version`, `counts`, `ray_geometry`, `context`, `coverage`, `hour_rank`) and about 3 GB of memory at
+the peak (`hour_rank`). Run at most `memory / 3.5 GB` sessions in parallel. `code_version` reads the
+`hourly_summary.csv` of every hour of a run once per session (to find the launches), so the first hour of each
+run takes a little longer. `hour_rank` needs the observation error of each run (`obs_sigma_tecu` in the
+registry, or `ObsN` / `NTECUObsErr` in the folder name); without it the spectrum is stored and the ranks are
+left empty until the registry is completed (no re-staging needed).
 
 ## 5. Changing a parameter
 
