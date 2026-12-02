@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from .config.params import load_schema
 from .engine import extractor_modules
+from .extractors import ALL
 
 META_DOC = {
     "run_label": ("", "run folder name (run group, level L1)"),
@@ -38,8 +39,9 @@ def render() -> str:
              "## Columns present in every table", ""]
     lines += _table(META_DOC.items())
     schema = load_schema()
-    for m in extractor_modules():
-        lines += ["", f"## Table `{m.NAME}` (level {m.LEVEL}, version {m.VERSION})", "", m.DESCRIPTION, ""]
+    for m in extractor_modules(list(ALL)):
+        od = " — on demand: run only when named in `--extractors`" if getattr(m, "ON_DEMAND", False) else ""
+        lines += ["", f"## Table `{m.NAME}` (level {m.LEVEL}, tier {m.TIER}, version {m.VERSION}){od}", "", m.DESCRIPTION, ""]
         if m.PARAMS:
             lines.append("Parameters: " + ", ".join(
                 f"`{p}` (default {schema[p]['default']} {schema[p].get('unit', '')})".replace(" )", ")")

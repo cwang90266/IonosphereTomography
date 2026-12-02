@@ -26,7 +26,7 @@ import pandas as pd
 from .config.validation import calibration_of, validation_id
 
 NAME = "validation"
-VERSION = 1
+VERSION = 2                     # 2: u_isr_ms_full per H8 row, u_iono per period (S12)
 VALIDATION = ("isr", "ionosonde")
 PARAMS = ("bands.edges_km", "isr.rel_sigma_floor", "isr.fill_interior_policy", "peaks.e_top_km",
           "peaks.f_top_km", "validation.iono_match_max_dt_min", "validation.isr_calibration_mode",
@@ -348,7 +348,7 @@ def h8_station(isr: IsrData, ionos: list[IonoData], params: dict) -> tuple[pd.Da
     # bottomside shape difference of isr* and ionosonde on the valid ISR gates inside the ionosonde coverage
     io_by_id = {io.id: io for io in ionos}
     eta = params["h8.shape_min_peak_fraction"]
-    shape, ngates, shape_full, ngates_full = [], [], [], []
+    shape, ngates, shape_full, ngates_full, ums = [], [], [], [], []
     for _, r in per.iterrows():
         io = io_by_id[r["iono_id"]]
         i, j = int(r["_i"]), int(r["_j"])
@@ -357,6 +357,8 @@ def h8_station(isr: IsrData, ionos: list[IonoData], params: dict) -> tuple[pd.Da
         ref = iono_on_gates(io, j, zi)
         isr_star = isr.ne[v, i] * (r["c_applied"] if r["calibration_applied"] and np.isfinite(r["c_applied"]) else 1.0)
         full = np.isfinite(ref) & (ref > 0)
+        uu = isr.u[v, i][full]
+        ums.append(float(np.mean(uu ** 2)) if uu.size else np.nan)
         upper = full & (np.where(full, ref, 0) >= eta * r["NmF2_iono"])
         for m, out_rms, out_n in ((upper, shape, ngates), (full, shape_full, ngates_full)):
             out_n.append(int(m.sum()))
@@ -369,6 +371,7 @@ def h8_station(isr: IsrData, ionos: list[IonoData], params: dict) -> tuple[pd.Da
     per["n_shape_gates"] = ngates
     per["ref_shape_rms_full_dex"] = shape_full  # the whole common bottomside (diagnostic)
     per["n_shape_gates_full"] = ngates_full
+    per["u_isr_ms_full"] = ums                  # mean u_g^2 (dex^2) on those gates, for u_iono (S12)
     per["ref_disagree"] = ((per["ref_shape_rms_dex"] > params["h8.ref_disagree_dex"])
                            | (per["dhmF2_km"].abs() > params["h8.ref_disagree_hmf2_km"]))
     per = per.drop(columns=["_i", "_j"])
@@ -389,8 +392,23 @@ def h8_station(isr: IsrData, ionos: list[IonoData], params: dict) -> tuple[pd.Da
             calibration_unstable=bool(iqr > params["h8.unstable_iqr_dex"]) if lc.size else False,
             calibration_mode=mode, isr_calibration=isr.calibration, nmf2_reference=isr.nmf2_reference,
             dhmF2_median_km=float(g["dhmF2_km"].median()), ref_shape_rms_median_dex=float(g["ref_shape_rms_dex"].median()),
-            n_shape=int(g["ref_shape_rms_dex"].notna().sum()), ref_disagree_share=float(g["ref_disagree"].mean())))
+            n_shape=int(g["ref_shape_rms_dex"].notna().sum()), ref_disagree_share=float(g["ref_disagree"].mean()),
+            **_u_iono(g)))
     return per, pd.DataFrame(prow)
+
+
+def _u_iono(g: pd.DataFrame) -> dict:
+    """S12 ionosonde uncertainty of a period, treating ISR and ionosonde errors as independent:
+    u_iono^2 = max(0, mean D^2 - mean u_isr^2) over the common bottomside gates of all matched profiles
+    (gate-weighted), floor 0.05 dex when not positive."""
+    ok = g["ref_shape_rms_full_dex"].notna() & g["u_isr_ms_full"].notna() & (g["n_shape_gates_full"] > 0)
+    if not ok.any():
+        return dict(u_iono_dex=np.nan, u_iono_floor=False)
+    n = g.loc[ok, "n_shape_gates_full"]
+    d2 = float((g.loc[ok, "ref_shape_rms_full_dex"] ** 2 * n).sum() / n.sum())
+    u2 = float((g.loc[ok, "u_isr_ms_full"] * n).sum() / n.sum())
+    v = d2 - u2
+    return dict(u_iono_dex=float(np.sqrt(v)) if v > 0 else 0.05, u_iono_floor=bool(v <= 0))
 
 
 # ---- everything ---------------------------------------------------------------------------------
@@ -480,6 +498,7 @@ TABLES = {
         "n_shape_gates": ("", "gates in ref_shape_rms_dex (missing below 3)"),
         "ref_shape_rms_full_dex": ("dex", "the same over the whole common bottomside (equal to ref_shape_rms_dex at the default eta = 0)"),
         "n_shape_gates_full": ("", "gates in ref_shape_rms_full_dex"),
+        "u_isr_ms_full": ("dex2", "mean squared ISR log uncertainty u_g^2 on those gates (for u_iono, S12)"),
         "ref_disagree": ("", "ref_shape_rms_dex > h8.ref_disagree_dex or |dhmF2_km| > h8.ref_disagree_hmf2_km")}),
     "validation_h8_period": ("H8 per station and calibration period", ["station_code"], {
         "station_code": ("", "station code"), "isr_id": ("", "ISR entry"), "iono_id": ("", "ionosonde entry"),
@@ -495,5 +514,7 @@ TABLES = {
         "dhmF2_median_km": ("km", "median hmF2_isr - hmF2_iono"),
         "ref_shape_rms_median_dex": ("dex", "median ref_shape_rms_dex"),
         "n_shape": ("", "profiles with a shape difference"),
-        "ref_disagree_share": ("", "share of matched profiles flagged ref_disagree")}),
+        "ref_disagree_share": ("", "share of matched profiles flagged ref_disagree"),
+        "u_iono_dex": ("dex", "S12 ionosonde log uncertainty: sqrt(max(0, mean D^2 - mean u_isr^2)), floor 0.05"),
+        "u_iono_floor": ("", "true when the floor was used")}),
 }

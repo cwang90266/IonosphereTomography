@@ -203,3 +203,88 @@ tec.rel_floor_tecu:
   unit: TECU
   description: S5 - rays with measured TEC below this are excluded from the relative error
   needs_staging: false
+s13.extreme_ne:
+  default: 2.0e+12
+  unit: m-3
+  description: S13 - densities above this are extreme (tightened from 5e12 of the earlier scoring code)
+  needs_staging: true
+s13.waviness_prominence:
+  default: 0.1
+  unit: dex
+  description: S13 - minimum prominence of a log10-density peak along a column
+  needs_staging: true
+s13.members:
+  default: 200
+  unit: ""
+  description: S13 - members sampled (fixed seed) for the member waviness
+  needs_staging: true
+s13.skip_bottom_level:
+  default: true
+  unit: ""
+  description: S13 - leave the bottom model level out of the non-positive test (some bases are 0 there by construction)
+  needs_staging: true
+s13.wavy_peaks:
+  default: 3
+  unit: ""
+  description: S13 - a column with at least this many peaks is wavy
+  needs_staging: false
+s13.centre_radius_km:
+  default: 500.0
+  unit: km
+  description: S13 - radius of the centre domain
+  needs_staging: false
+s13.wavy_ok_frac:
+  default: 0.01
+  unit: ""
+  description: S13 - physical_ok needs a wavy share of mean columns below this (centre domain)
+  needs_staging: false
+s10.dominance_share:
+  default: 0.5
+  unit: ""
+  description: S10 - dominated when the largest impact share exceeds this
+  needs_staging: false
+s10.closure_max:
+  default: 0.2
+  unit: ""
+  description: S10 - per-profile numbers reliable when the closure error is at most this
+  needs_staging: false
+s10.align_threshold:
+  default: 0.3
+  unit: ""
+  description: S10 - profiles with align > this count towards, < -this away from a reference
+  needs_staging: false
+s11.r_max_dex:
+  default: 0.1
+  unit: dex
+  description: S11 - representability flag when the best fit still misses by more than this
+  needs_staging: false
+s11.max_iter:
+  default: 50
+  unit: ""
+  description: S11 - iteration limit of the representation fit
+  needs_staging: true
+s11.rtol:
+  default: 1.0e-6
+  unit: ""
+  description: S11 - relative tolerance of the representation fit
+  needs_staging: true
+s11b.huber_k:
+  default: 2.0
+  unit: ""
+  description: S11b - Huber threshold (in observation-error units)
+  needs_staging: true
+s11b.z_max:
+  default: 3.5
+  unit: ""
+  description: S11b - a profile is ro_inconsistent when its robust z-score exceeds this
+  needs_staging: false
+s11b.rms_min:
+  default: 1.0
+  unit: ""
+  description: S11b - a profile is flagged only when its RMS normalised residual also exceeds this (observation-error units)
+  needs_staging: false
+s11b.max_iter:
+  default: 20
+  unit: ""
+  description: S11b - outer (Gauss-Newton / IRLS) iterations
+  needs_staging: true

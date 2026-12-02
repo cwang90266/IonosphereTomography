@@ -22,7 +22,7 @@ name stands for a family of columns (e.g. `_median`, `_p90`; one per band or thr
 | `status` |  | ok \| empty (no rows) \| unavailable (a required input does not exist) \| error |
 | `error` |  | error or unavailability message |
 
-## Table `status` (level L3, version 1)
+## Table `status` (level L3, tier raw, version 1)
 
 run status, observation counts, state size and wall time per condition and style (S1 core)
 
@@ -42,7 +42,7 @@ run status, observation counts, state size and wall time per condition and style
 | `boost_amplitude` |  | diagonal boost amplitude recorded by the run for this condition |
 | `boost_log_space` |  | whether the boost was applied in log space |
 
-## Table `code_version` (level L2, version 1)
+## Table `code_version` (level L2, tier raw, version 1)
 
 H1: computation time of the hour, deployed server commit, fingerprint lower bound, has_<change> flags
 
@@ -71,7 +71,7 @@ Parameters: `h1.launch_gap_min` (default 60.0 min).
 | `has_spline_style` |  | the hour's code includes 16ceafe: SPLINE parameterization style with optimized knots |
 | `has_boost_nan_fix` |  | the hour's code includes c20856e: fix of NaN propagation from IRI2020 sentinel densities in the diagonal boost |
 
-## Table `counts` (level L2, version 1)
+## Table `counts` (level L2, tier raw, version 1)
 
 H2-H3: RO profiles and TEC rays assimilated in the hour (RO, IGS), and the RO set's composition
 
@@ -91,7 +91,7 @@ H2-H3: RO profiles and TEC rays assimilated in the hour (RO, IGS), and the RO se
 | `max_receiver_share` |  | largest share of the RO profiles from one receiver |
 | `max_receiver` |  | that receiver |
 
-## Table `convergence` (level L3, version 1)
+## Table `convergence` (level L3, tier raw, version 1)
 
 S6: fraction of batches converged per style (from the style-comparison plot for existing runs)
 
@@ -107,7 +107,7 @@ S6: fraction of batches converged per style (from the style-comparison plot for 
 | `source` |  | plot (one batch) \| plot_relative (several batches) |
 | `style_order` |  | mode_timing (slot order taken from mode_timing.csv) |
 
-## Table `ray_geometry` (level L2, version 1)
+## Table `ray_geometry` (level L2, tier raw, version 1)
 
 H5-H7 hour summaries: ROI path fraction, lowest tangent altitude, tangent check
 
@@ -176,7 +176,7 @@ H5 per IGS receiver-satellite arc
 | `n_rays` |  |  |
 | `roi_path_fraction_*` |  | H5 over the arc's rays (n, min, p10, median, mean, p90, max) |
 
-## Table `context` (level L2, version 1)
+## Table `context` (level L2, tier raw, version 1)
 
 Context: F10.7, ap/Kp, IRI sampling ranges; per reference point solar time, zenith angle and prior spread
 
@@ -214,7 +214,7 @@ Context per reference point (ROI centre, validation stations in the ROI)
 | `prior_hmF2_median_km` | km | median over samples of the height of the F-band maximum |
 | `message` |  |  |
 
-## Table `coverage` (level L2, version 1)
+## Table `coverage` (level L2, tier raw, version 1)
 
 H4-H4c: coverage of the ROI-centre and validation-station columns, overall and per band
 
@@ -251,7 +251,7 @@ H4 per-level counts (re-aggregation of bands without staging)
 | `weight_total` |  | sum of g_v(p) over N_{p,k} |
 | `weight_observed` |  | the same over observed entries |
 
-## Table `hour_rank` (level L2, version 1)
+## Table `hour_rank` (level L2, tier raw, version 1)
 
 H9-H9b: effective rank and DFS of the noise-scaled observation operator (whole grid, centre and station regions)
 
@@ -291,11 +291,79 @@ H9 spectra: singular values of H_J S (TECU), per region
 | `obs_set` |  |  |
 | `singular_values_tecu` | TECU | descending list of hat s_i >= the floor |
 
-## Table `reductions` (level L3, version 2)
+## Table `s11` (level L3, tier raw, version 1)
+
+S11: best representation of each station reference profile within the style (R, R_u, excess error)
+
+Parameters: `s11.r_max_dex` (default 0.1 dex), `s11.max_iter` (default 50), `s11.rtol` (default 1e-06), `bands.edges_km` (default [150.0, 450.0] km), `edp.isr_max_dt_min` (default 30.0 min), `edp.iono_bottomside_only` (default True), `isr.fill_interior_policy` (default drop_all), `isr.rel_sigma_floor` (default 0.05), `peaks.e_top_km` (default 150.0 km), `peaks.f_top_km` (default 450.0 km), `validation.iono_match_max_dt_min` (default 30.0 min), `validation.isr_calibration_mode` (default per_period), `validation.period_gap_days` (default 7.0 day).
+
+Validation data: isr, ionosonde.
+
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  |  |
+| `style` |  |  |
+| `batch_index` |  |  |
+| `station` |  |  |
+| `reference` |  | isr \| isr_cal \| iono |
+| `local_style` |  | fit restricted to the station triangle |
+| `n_params` |  | fitted coefficients |
+| `n_gates` |  |  |
+| `R_dex` | dex | rms log10 misfit of the best fit (equal weights) |
+| `R_<band>_dex` | dex | the same restricted to the band |
+| `R_u_chi` |  | uncertainty-weighted best fit: rms of (misfit / u_g), ISR references |
+| `start` |  | start that gave the best fit: prior \| analysis |
+| `rmse_log_a` | dex | S7 analysis rmse_log on the same gates (from the Tier R product when present) |
+| `excess_error_dex` | dex | rmse_log_a - R |
+| `representable` |  | R <= s11.r_max_dex |
+| `nfev` |  | function evaluations |
+| `message` |  |  |
+
+## Table `s11b` (level L3, tier raw, version 2) — on demand: run only when named in `--extractors`
+
+S11b (on demand): best robust TEC fit, per-profile misfit, ro_inconsistent flags
+
+Parameters: `operator.num_segments` (default 1000), `s11b.huber_k` (default 2.0), `s11b.z_max` (default 3.5), `s11b.rms_min` (default 1.0), `s11b.max_iter` (default 20), `bands.edges_km` (default [150.0, 450.0] km), `peaks.e_bottom_km` (default 90.0 km).
+
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  |  |
+| `style` |  |  |
+| `sigma_tecu` | TECU |  |
+| `sigma_source` |  |  |
+| `bestfit_rmse_{ro,igs}` | TECU | best-fit (Huber) TEC RMSE |
+| `bestfit_rmse_ro_<band>` | TECU | by tangent band E/F/topside |
+| `bestfit_rmse_ls_ro` | TECU | least-squares best fit |
+| `chi2_per_obs` |  | mean squared normalised residual (Huber fit) |
+| `analysis_rmse_ro` | TECU | final analysis TEC RMSE (Tier R Y_final, else mean state) |
+| `analysis_to_bestfit` |  | analysis_rmse_ro / bestfit_rmse_ro |
+| `n_inconsistent` |  | flagged RO profiles |
+| `n_iter` |  |  |
+| `message` |  |  |
+
+### Detail table `s11b_profiles` (written by `s11b`)
+
+S11b per RO profile
+
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  |  |
+| `style` |  |  |
+| `obs_label` |  |  |
+| `rec_id` |  |  |
+| `prn_id` |  |  |
+| `occ_type` |  |  |
+| `n_rays` |  |  |
+| `rms_resid` |  | RMS of normalised residuals at the best fit |
+| `mean_resid` |  | their mean (bias) |
+| `z` |  | robust z-score of rms_resid |
+| `ro_inconsistent` |  | z > s11b.z_max and rms_resid > s11b.rms_min |
+
+## Table `reductions` (level L3, tier R, version 4)
 
 Tier R products per condition and style (postproc/reductions/*.nc): source, size, checks
 
-Parameters: `operator.num_segments` (default 1000), `bands.edges_km` (default [150.0, 450.0] km), `reductions.quantiles` (default [5.0, 50.0, 95.0] %).
+Parameters: `operator.num_segments` (default 1000), `bands.edges_km` (default [150.0, 450.0] km), `reductions.quantiles` (default [5.0, 50.0, 95.0] %), `s13.extreme_ne` (default 2000000000000.0 m-3), `s13.waviness_prominence` (default 0.1 dex), `s13.members` (default 200), `s13.skip_bottom_level` (default True).
 
 Validation data: isr, ionosonde.
 
@@ -325,7 +393,7 @@ Files written to postproc/ (for the 'to archive' list)
 | `sha256` |  |  |
 | `bytes` |  |  |
 
-## Table `ensemble_info` (level L3, version 1)
+## Table `ensemble_info` (level L3, tier M, version 1)
 
 S1: state dimension, ensemble size, number of batches
 
@@ -338,7 +406,7 @@ S1: state dimension, ensemble size, number of batches
 | `n_batches` |  | assimilation batches in the hour |
 | `source` |  | source of the Tier R product: raw \| npz |
 
-## Table `tec_stats` (level L3, version 1)
+## Table `tec_stats` (level L3, tier M, version 1)
 
 S2-S5: TEC residual summaries, pooled RMSE/bias/relative errors by tangent-altitude region
 
@@ -383,7 +451,7 @@ S4/S5 per RO profile and region
 | `nrmse_a` | % |  |
 | `n_below_floor` |  |  |
 
-## Table `edp_stats` (level L3, version 2)
+## Table `edp_stats` (level L3, tier M, version 2)
 
 S7/S7u/S8: EDP errors vs ISR, calibrated ISR and ionosonde, per band (batch-reduced)
 
@@ -426,7 +494,7 @@ S7/S7u/S8 per batch
 | `<measure>_f` |  | forecast: bias_log, rmse_log (dex), rmse_lin (m-3), relrmse (%), chi_log, frac_within_2u, rmse_log_reliable (ISR only), shape_bias, shape_rmse, shape_rmse_log (S8) |
 | `<measure>_a` |  | analysis: bias_log, rmse_log (dex), rmse_lin (m-3), relrmse (%), chi_log, frac_within_2u, rmse_log_reliable (ISR only), shape_bias, shape_rmse, shape_rmse_log (S8) |
 
-## Table `peaks` (level L3, version 2)
+## Table `peaks` (level L3, tier M, version 2)
 
 S9: NmF2, hmF2, NmE, hmE of forecast, analysis and references (ISR, calibrated ISR, ionosonde), errors
 
@@ -504,7 +572,101 @@ S9 grid peaks: model profiles on the model heights at each reference point
 | `e_prominence_dex_f` |  |  |
 | `e_prominence_dex_a` |  |  |
 
-## Validation-level tables (version 1)
+## Table `s10` (level L3, tier M, version 1)
+
+S10: impact attribution of RO profiles at the stations (per batch and station)
+
+Parameters: `s10.dominance_share` (default 0.5), `s10.closure_max` (default 0.2), `s10.align_threshold` (default 0.3), `edp.isr_max_dt_min` (default 30.0 min), `edp.iono_bottomside_only` (default True), `isr.fill_interior_policy` (default drop_all), `isr.rel_sigma_floor` (default 0.05), `peaks.e_top_km` (default 150.0 km), `peaks.f_top_km` (default 450.0 km), `validation.iono_match_max_dt_min` (default 30.0 min), `validation.isr_calibration_mode` (default per_period), `validation.period_gap_days` (default 7.0 day).
+
+Validation data: isr, ionosonde.
+
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  |  |
+| `style` |  |  |
+| `batch_index` |  |  |
+| `station` |  |  |
+| `n_entries` |  | entries with an impact profile |
+| `top1_share` |  |  |
+| `top3_share` |  |  |
+| `dominated` |  | top1_share > s10.dominance_share |
+| `cancellation` |  | 1 - \|sum I\| / sum \|I\| |
+| `conflict_share` |  | share of influence opposing the net change |
+| `closure` |  | \|sum I - delta\| / \|delta\| (delta = analysis - forecast at the station) |
+| `s10_reliable` |  | closure <= s10.closure_max |
+| `n_toward_<r>` |  | entries with align_<r> > s10.align_threshold (r = isr, isr_cal, iono) |
+| `n_away_<r>` |  | entries with align_<r> < -s10.align_threshold |
+| `net_align_<r>` |  | cos(sum I, d_r) on the reference's coverage |
+
+### Detail table `s10_entries` (written by `s10`)
+
+S10 per RO/IGS entry
+
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  |  |
+| `style` |  |  |
+| `batch_index` |  |  |
+| `station` |  |  |
+| `entry` |  | entry label |
+| `impact_total` | m-3 | sum_k \|I(h_k)\| |
+| `impact_share` |  |  |
+| `align_net` |  | cos(I, sum I) |
+| `align_<r>` |  | cos(I, d_r) on M_r |
+| `proj_<r>` | m-3 | <I, d_r> / \|d_r\| on M_r |
+
+## Table `s12` (level L3, tier M, version 1)
+
+S12: model errors relative to the ISR-ionosonde disagreement; spread ratio and ensemble coverage
+
+Parameters: `bands.edges_km` (default [150.0, 450.0] km), `edp.isr_max_dt_min` (default 30.0 min), `edp.iono_bottomside_only` (default True), `isr.fill_interior_policy` (default drop_all), `isr.rel_sigma_floor` (default 0.05), `peaks.e_top_km` (default 150.0 km), `peaks.f_top_km` (default 450.0 km), `validation.iono_match_max_dt_min` (default 30.0 min), `validation.isr_calibration_mode` (default per_period), `validation.period_gap_days` (default 7.0 day).
+
+Validation data: isr, ionosonde.
+
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  |  |
+| `style` |  |  |
+| `batch_index` |  |  |
+| `station` |  |  |
+| `band` |  | all, E, F, topside |
+| `isr_star` |  | isr_cal or isr |
+| `n_common` |  | model heights in both references' coverage |
+| `ref_disagreement` | dex | Delta_ref = rms(D) on the common coverage |
+| `resolvability_{f,a}_{isr,iono}` |  | Q = rms(e) / Delta_ref on the common coverage |
+| `ref_agreement_of_change` |  | both_improved \| both_worse \| mixed (rms(e_a) - rms(e_f) for isr* and iono) |
+| `change_resolvable` |  | \|rms(e_a) - rms(e_f)\| > Delta_ref for both references |
+| `spread_ratio_{f,a}_{isr,iono}` |  | rms(e) / sqrt(mean(s^2 + u^2)) on the reference's coverage |
+| `coverage90_{f,a}_{isr,iono}` |  | share of heights where the reference is inside the ensemble 5-95 % range |
+| `u_iono_dex` | dex | ionosonde uncertainty used |
+| `u_iono_floor` |  |  |
+| `single_reference` |  | only one reference matched (no Delta_ref, Q, agreement) |
+
+## Table `s13` (level L3, tier M, version 2)
+
+S13: non-finite, non-positive and extreme densities, wavy columns, physical_ok (whole grid, centre)
+
+Parameters: `s13.wavy_peaks` (default 3), `s13.centre_radius_km` (default 500.0 km), `s13.wavy_ok_frac` (default 0.01), `s13.skip_bottom_level` (default True).
+
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  |  |
+| `style` |  |  |
+| `field` |  | f (prior) or a (final analysis) |
+| `domain` |  | grid or centre |
+| `n_columns` |  |  |
+| `nonfinite_frac` |  | share of member values not finite |
+| `nonpositive_mean_frac` |  | share of mean values <= 0 (above the bottom level when s13.skip_bottom_level) |
+| `nonpositive_member_frac` |  |  |
+| `extreme_mean_frac` |  | share of mean values > s13.extreme_ne (Tier R attribute) |
+| `extreme_member_frac` |  |  |
+| `max_mean` | m-3 |  |
+| `p999_member` | m-3 | largest per-column 99.9th percentile of the member values |
+| `wavy_mean_frac` |  | share of mean columns with >= s13.wavy_peaks log10 peaks |
+| `wavy_member_frac` |  | the same over sampled member columns |
+| `physical_ok` |  | centre domain: no non-finite, non-positive or extreme mean values and wavy share < s13.wavy_ok_frac |
+
+## Validation-level tables (version 2)
 
 Computed from the validation files alone (`validation derive`; automatically after `validation import`
 and before `extract` when stale). Shared by all runs. Parameters: `bands.edges_km`, `isr.rel_sigma_floor`, `isr.fill_interior_policy`, `peaks.e_top_km`, `peaks.f_top_km`, `validation.iono_match_max_dt_min`, `validation.isr_calibration_mode`, `validation.period_gap_days`, `h8.unstable_iqr_dex`, `h8.ref_disagree_dex`, `h8.ref_disagree_hmf2_km`, `h8.shape_min_peak_fraction`.
@@ -569,6 +731,7 @@ H8 per ISR profile matched to an ionosonde record (plan 8.0d.9)
 | `n_shape_gates` |  | gates in ref_shape_rms_dex (missing below 3) |
 | `ref_shape_rms_full_dex` | dex | the same over the whole common bottomside (equal to ref_shape_rms_dex at the default eta = 0) |
 | `n_shape_gates_full` |  | gates in ref_shape_rms_full_dex |
+| `u_isr_ms_full` | dex2 | mean squared ISR log uncertainty u_g^2 on those gates (for u_iono, S12) |
 | `ref_disagree` |  | ref_shape_rms_dex > h8.ref_disagree_dex or \|dhmF2_km\| > h8.ref_disagree_hmf2_km |
 
 ### Table `validation_h8_period` (latest derivation per station_code)
@@ -597,6 +760,8 @@ H8 per station and calibration period
 | `ref_shape_rms_median_dex` | dex | median ref_shape_rms_dex |
 | `n_shape` |  | profiles with a shape difference |
 | `ref_disagree_share` |  | share of matched profiles flagged ref_disagree |
+| `u_iono_dex` | dex | S12 ionosonde log uncertainty: sqrt(max(0, mean D^2 - mean u_isr^2)), floor 0.05 |
+| `u_iono_floor` |  | true when the floor was used |
 
 ## Parameters
 
@@ -641,3 +806,20 @@ H8 per station and calibration period
 | `summary.batch_reduce` | mean |  | no | S7/S8 L3 scalars from per-batch values: mean or last |
 | `isr.reliable_rel_sigma` | 0.3 |  | no | S7u - gates with 0 < sigma/Ne <= this are reliable (rmse_log_reliable) |
 | `tec.rel_floor_tecu` | 1.0 | TECU | no | S5 - rays with measured TEC below this are excluded from the relative error |
+| `s13.extreme_ne` | 2000000000000.0 | m-3 | yes | S13 - densities above this are extreme (tightened from 5e12 of the earlier scoring code) |
+| `s13.waviness_prominence` | 0.1 | dex | yes | S13 - minimum prominence of a log10-density peak along a column |
+| `s13.members` | 200 |  | yes | S13 - members sampled (fixed seed) for the member waviness |
+| `s13.skip_bottom_level` | True |  | yes | S13 - leave the bottom model level out of the non-positive test (some bases are 0 there by construction) |
+| `s13.wavy_peaks` | 3 |  | no | S13 - a column with at least this many peaks is wavy |
+| `s13.centre_radius_km` | 500.0 | km | no | S13 - radius of the centre domain |
+| `s13.wavy_ok_frac` | 0.01 |  | no | S13 - physical_ok needs a wavy share of mean columns below this (centre domain) |
+| `s10.dominance_share` | 0.5 |  | no | S10 - dominated when the largest impact share exceeds this |
+| `s10.closure_max` | 0.2 |  | no | S10 - per-profile numbers reliable when the closure error is at most this |
+| `s10.align_threshold` | 0.3 |  | no | S10 - profiles with align > this count towards, < -this away from a reference |
+| `s11.r_max_dex` | 0.1 | dex | no | S11 - representability flag when the best fit still misses by more than this |
+| `s11.max_iter` | 50 |  | yes | S11 - iteration limit of the representation fit |
+| `s11.rtol` | 1e-06 |  | yes | S11 - relative tolerance of the representation fit |
+| `s11b.huber_k` | 2.0 |  | yes | S11b - Huber threshold (in observation-error units) |
+| `s11b.z_max` | 3.5 |  | no | S11b - a profile is ro_inconsistent when its robust z-score exceeds this |
+| `s11b.rms_min` | 1.0 |  | no | S11b - a profile is flagged only when its RMS normalised residual also exceeds this (observation-error units) |
+| `s11b.max_iter` | 20 |  | yes | S11b - outer (Gauss-Newton / IRLS) iterations |

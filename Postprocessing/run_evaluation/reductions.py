@@ -18,6 +18,12 @@ One NetCDF file per (condition, style), ``postproc/reductions/<condition>_<style
   (profile or IGS arc, dimension ``obs``), ``obs_label``, ``obs_tec_type`` and ``obs_is_ro``; the mean-state
   prediction ``Ymean_state_prior``/``Ymean_state_final`` (H applied to the decoded ensemble-mean state, the run's
   own internal diagnostic); attributes ``n_state``, ``n_members``.
+* version 3: ``impact`` (batch, impact_point, entry, height), the per-entry impact profiles at each query point the
+  run wrote (``<prefix>_<STYLE>/impact_vectors/<point>/batchNNNN_data.nc``; S10), with ``impact_entry`` labels and
+  ``impact_point_code`` (the validation station code matched by station name); member-level S13 statistics per
+  grid column for prior and final (``s13_{prior,final}_{nonfinite,nonpositive,extreme}`` counts over heights x
+  members; version 4: the non-positive count leaves out the bottom level when ``s13.skip_bottom_level``, ``..._p999``, and ``..._npeaks_members`` (sampled member, geo), the log10 peak count of up to
+  ``s13.members`` members); vertex coordinates ``geo_lat``/``geo_lon``.
 
 Conventions follow ``Run_Scoring/extract_run_diagnostics.py`` (std with ddof 0; log std of max(Ne, 1)), so
 products from npz extracts and from raw outputs are comparable. A product built from an npz extract has only the
@@ -125,6 +131,19 @@ def build_raw(ctx, condition: str, style: str) -> xr.Dataset:
     Yf, Ya = np.full(H.shape[0], np.nan), np.full(H.shape[0], np.nan)
     out = {}
 
+    s13p = (float(ctx.param("s13.extreme_ne")), float(ctx.param("s13.waviness_prominence")), int(ctx.param("s13.members")))
+    k_np = 1 if ctx.param("s13.skip_bottom_level") else 0               # the bottom level may be 0 by construction
+
+    def s13_members(D, name):
+        ext, prom, nm = s13p
+        fin = np.isfinite(D)
+        out[f"s13_{name}_nonfinite"] = (~fin).sum(axis=(0, 2)).astype(np.int32)
+        out[f"s13_{name}_nonpositive"] = (fin[k_np:] & (D[k_np:] <= 0)).sum(axis=(0, 2)).astype(np.int32)
+        out[f"s13_{name}_extreme"] = (fin & (D > ext)).sum(axis=(0, 2)).astype(np.int32)
+        out[f"s13_{name}_p999"] = np.nanpercentile(np.where(fin, D, np.nan).transpose(1, 0, 2).reshape(V, -1), 99.9, axis=1)
+        pick = np.random.default_rng(0).choice(D.shape[-1], size=min(nm, D.shape[-1]), replace=False)
+        out[f"s13_{name}_npeaks_members"] = np.stack([count_peaks(D[:, :, m], prom) for m in pick]).astype(np.int8)
+
     def summarise(D, tag, b):
         for i, o in enumerate(ref_ops):
             st = profile_stats(column(D, o), quant)
@@ -138,6 +157,7 @@ def build_raw(ctx, condition: str, style: str) -> xr.Dataset:
         out[f"Ymean_state_{name}"] = H @ Dm
 
     def full_products(D, name):
+        s13_members(D, name)
         Dm = D.mean(axis=-1)
         flat = Dm.reshape(-1)
         out[f"Y_{name}"] = H @ flat
@@ -186,6 +206,7 @@ def build_raw(ctx, condition: str, style: str) -> xr.Dataset:
     del D_prev
 
     y = observed_tec(ctx)
+    imp, imp_entries, imp_points, imp_codes = impact_profiles(ctx, condition, style, nb, K)
     ds = xr.Dataset(
         {**{f"ref_{k}": (("batch", "reference", "height"), v) for k, v in R.items()},
          "ref_f_quantile": (("batch", "reference", "quantile", "height"), RQ["f"]),
@@ -199,17 +220,75 @@ def build_raw(ctx, condition: str, style: str) -> xr.Dataset:
          **obs_vars(rays.profiles),
          **{k: (("profile", "height"), out[k]) for k in ("tp_prior_mean", "tp_prior_logstd", "tp_final_mean", "tp_final_logstd")},
          **{k: (("height", "geo"), out[k].astype(np.float32)) for k in ("grid_prior_mean", "grid_prior_logstd",
-                                                                          "grid_final_mean", "grid_final_logstd")}},
+                                                                          "grid_final_mean", "grid_final_logstd")},
+         **{f"s13_{n}_{k}": (("geo",), out[f"s13_{n}_{k}"]) for n in ("prior", "final")
+            for k in ("nonfinite", "nonpositive", "extreme", "p999")},
+         **{f"s13_{n}_npeaks_members": (("s13_member", "geo"), out[f"s13_{n}_npeaks_members"]) for n in ("prior", "final")},
+         "impact": (("batch", "impact_point", "entry", "height"), imp)},
         coords=dict(height=alt, reference=[r["reference"] for r in refs], quantile=np.asarray(quant, dtype=float),
                     batch=np.arange(nb), ref_lat=("reference", [r["lat"] for r in refs]),
                     ref_lon=("reference", [r["lon"] for r in refs]),
                     ref_interpolation=("reference", [o[2] for o in ref_ops]),
-                    profile_label=("profile", [str(x) for x in tp.get("label", pd.Series(range(len(tp))))])),
+                    profile_label=("profile", [str(x) for x in tp.get("label", pd.Series(range(len(tp))))]),
+                    geo_lat=("geo", grid.lonlat[:, 1]), geo_lon=("geo", grid.lonlat[:, 0]),
+                    impact_entry=("entry", imp_entries), impact_point=imp_points,
+                    impact_point_code=("impact_point", imp_codes)),
         attrs=dict(source="raw", n_batches=nb, e_top_km=e_top, n_state=n_state, n_members=n_members,
+                   param_shape=json.dumps(list(prior.param_shape)), s13_extreme_ne=s13p[0],
+                   s13_waviness_prominence=s13p[1], s13_skip_bottom_level=int(k_np),
                    batch_start=json.dumps([str(m.get("batch_start_time")) for m in metas]),
                    batch_end=json.dumps([str(m.get("batch_end_time")) for m in metas]),
                    unavailable="[]"))
     return ds
+
+
+def count_peaks(N: np.ndarray, prominence: float) -> np.ndarray:
+    """Number of local maxima of log10 max(N, 1e6) per column (K, V) with prominence >= ``prominence`` dex,
+    counting maxima at the top or bottom level (Run_Scoring/extract_run_diagnostics.count_peaks)."""
+    from scipy.signal import find_peaks
+    L = np.log10(np.clip(np.nan_to_num(N, nan=1e6), 1e6, None))
+    floor = L.min() - 1.0
+    return np.array([len(find_peaks(np.r_[floor, c, floor], prominence=prominence)[0]) for c in L.T])
+
+
+def station_names(ctx) -> dict[str, str]:
+    """{station_name attribute: code} of the validation files (impact-vector folders are named after it)."""
+    import netCDF4
+    out = {}
+    for s in ctx.shared.validation.get("stations", []):
+        try:
+            with netCDF4.Dataset(s["path"]) as nc:
+                out[str(nc.getncattr("station_name"))] = s["code"]
+        except (OSError, AttributeError):
+            continue
+    return out
+
+
+def impact_profiles(ctx, condition: str, style: str, nb: int, K: int):
+    """Impact profiles of every RO/IGS entry at each query point (S10 input); empty arrays when the run wrote
+    none (runs before 2026-11-05)."""
+    import netCDF4
+    root = ctx.hour_dir / condition / f"{ctx.prefix(condition)}_{style}" / "impact_vectors"
+    points = sorted(p for p in root.iterdir() if p.is_dir()) if root.exists() else []
+    names = station_names(ctx) if points else {}
+    entries, data = None, {}
+    for pi, pdir in enumerate(points):
+        for b in range(nb):
+            f = pdir / f"batch{b:04d}_data.nc"
+            if not f.exists():
+                continue
+            with netCDF4.Dataset(f) as nc:
+                nc.set_auto_mask(False)
+                e = [str(x) for x in nc["entry"][:]]
+                if entries is None:
+                    entries = e
+                if e == entries and nc["impact"].shape[1] == K:
+                    data[(b, pi)] = np.asarray(nc["impact"][:], dtype=float)
+    entries = entries or []
+    arr = np.full((nb, len(points), len(entries), K), np.nan)
+    for (b, pi), v in data.items():
+        arr[b, pi] = v
+    return arr, np.array(entries, dtype=object), [p.name for p in points], [names.get(p.name, "") for p in points]
 
 
 def obs_vars(profiles) -> dict:

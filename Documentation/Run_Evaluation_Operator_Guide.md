@@ -1,6 +1,6 @@
 # Run evaluation — operator's guide
 
-For the people running the post-processing on the server. It covers what exists so far (milestones M0–M5) and
+For the people running the post-processing on the server. It covers what exists so far (milestones M0–M6) and
 grows with each milestone; the full cycle with archiving support is completed in M7. Background and
 definitions: `Documentation/Run_Evaluation_Database_Plan.md` (Section 4.6 describes the concept of
 operations).
@@ -112,6 +112,11 @@ style for ANCHOR; the products are small (under 1 MB per condition and style).
 **Order and tiers.** `extract` always runs the extractors that read run files first, then `reductions` (Tier R,
 writes `postproc/`), then the metrics computed from Tier R (Tier M: `ensemble_info`, `tec_stats`, `edp_stats`,
 `peaks`). Tier M metrics are recomputed automatically when the Tier R products change.
+
+**On-demand diagnostics.** `s11b` (best robust fit of the hour's TEC; several minutes and a few GB per hour and
+style) is never run by default. Run it for selected hours: `extract --extractors s11b --runs RUN --hours HOUR ...`.
+A profile is flagged `ro_inconsistent` only when it is an outlier among the hour's profiles (robust z > 3.5)
+and its misfit exceeds the observation error (`s11b.rms_min`).
 
 **Without staging.** After a parameter change or a new Tier M metric, recompute from the database's copy of the
 Tier R products, with nothing staged:

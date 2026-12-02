@@ -1694,6 +1694,11 @@ Per-band values are computed from the same $x^\star_q$, restricted to $G^*_B$.
     errors.
   * The fit uses only the station column, so $R_q$ says nothing about the rest of the field.
 * **Cost:** a small fit per (hour, condition, style, station, batch), with no observation operator.
+* **As implemented (M6).** Least squares with the engine's analytic decode Jacobian composed with the station
+  interpolation (`fitting.station_fit`); local styles detected from `param_shape` = (n_coef, V): SPLINE (42
+  coefficients), ANCHOR (24); PCA_3D_10ex is global (244). First results: R ≤ `rmse_log_a` in all 7 rows; SPLINE
+  at Millstone Hill R = 0.03 dex against an analysis error of 0.21 dex (the ISR profile is representable; the
+  analysis misses it); ANCHOR at Tromsø R = 0.15 dex (not representable).
 
 #### 8.0d.4 S11b: best achievable fit to the measured TEC (observation space)
 
@@ -1737,11 +1742,23 @@ $$x^{\star} = \arg\min_{x} \; \Phi(x), \qquad \Phi(x) = \sum_{j \in J} \rho_k\!\
     mean $\bar r^\star_o$, which shows a bias;
   * the robust z-score of $\mathrm{RMS}^\star_o$ among the profiles of the hour,
     $z_o = (\mathrm{RMS}^\star_o - \mathrm{median}) / (1.4826\,\mathrm{MAD})$;
-  * the flag `ro_inconsistent` if $z_o > z_{\max}$ (parameter `s11b.z_max`, 3.5).
+  * the flag `ro_inconsistent` if $z_o > z_{\max}$ (parameter `s11b.z_max`, 3.5) **and**
+    $\mathrm{RMS}^\star_o > \mathrm{RMS}_{\min}$ (parameter `s11b.rms_min`, 1: the profile's misfit exceeds its
+    observation error). A profile fitted within its error is never flagged, however small the other misfits
+    are (decided after M6, below).
 * **Context of each flagged profile:** `rec_id`, `occ_type`, H5–H7, and its S10 impact at the station. These
   separate "bad data" from "far away, little influence" and from "strong gradients the style cannot
   represent". Gradients typically affect several neighbouring profiles; a data problem usually affects one
   profile, or one receiver across hours.
+
+**First result (M6, 4,000 km SPLINE, 27 Aug 14 UT; 95 s).** With no prior term, SPLINE's 8,806 coefficients
+nearly interpolate the 10,699 rays: best-fit RMSE 0.55 TECU (χ²/N = 0.012 at σ = 5 TECU), against an analysis
+RMSE of 16.7 TECU (ratio 30: the analysis is far from the best fit the style allows). The robust z-score is then
+relative to a tiny median misfit (0.03σ), and the 5 profiles it flags (all receiver 4) have misfits of only
+0.1–0.5σ. *Decided (2026-12-01):* a small best-fit misfit is not a problem in itself; the flag also requires
+$\mathrm{RMS}^\star_o > 1$ (`s11b.rms_min`, S11b version 2), so none of these 5 profiles is flagged. The fit is not
+regularised. The large analysis-to-best-fit ratio is not a contradiction either: the analysis is held back by the
+correlations between the spline coefficients in the IRI ensemble (the prior), which S11b deliberately leaves out.
 
 **Aggregation for Q7:**
 
@@ -1846,6 +1863,13 @@ reference only.
 * only at the query points configured in each run, normally the ISR station;
 * references only where matched.
 
+*As implemented (M6):* the impact profiles are copied into the Tier R product (version 3) and the query point
+is matched to the validation station by its station name. First result (4,000 km SPLINE, 27 Aug 14 UT, Millstone
+Hill): 65 entries, largest share 0.10, cancellation 0.78, conflict share 0.20, closure 0.209 (just above 0.2, so
+`s10_reliable` = false); the net change moved towards the calibrated ISR (`net_align_isr_cal` 0.76) and the
+ionosonde (0.59) but not towards the raw ISR (−0.01), as expected given the raw ISR's calibration error
+at Millstone Hill (H8).
+
 #### 8.0d.7 S12: consistency of ensemble spread, errors and references
 
 The forecast or analysis error at the station can only be judged against a reference, and the references
@@ -1920,8 +1944,20 @@ for $t \in \{f, a\}$. Two domains:
   * `s13.wavy_peaks`: 3;
   * `s13.members`: 200;
   * `s13.centre_radius_km`: 500;
-  * `s13.wavy_ok_frac`: 0.01.
+  * `s13.wavy_ok_frac`: 0.01;
+  * `s13.skip_bottom_level`: true (the bottom level is left out of the non-positive test).
 * **Gradients.** A vertical-gradient check (scale height) is not included for now.
+* **As implemented (M6).** Member statistics are computed while the members are decoded for Tier R (version
+  3: per-column counts and the peak counts of 200 sampled members), so S13 itself runs from the Tier R
+  products. `p999_member` is the largest per-column 99.9th percentile, not one percentile over all values
+  (the only difference from `field_stats`; all other quantities match it exactly on the 4,000 km SPLINE
+  hour).
+* **M6 finding: PowerLaw2 SPLINE is exactly zero at the lowest level.** In the 4,000 km PowerLaw2 run, the
+  prior and analysis means are 0 at 60 km in every column (the basis's boundary condition), so
+  `nonpositive_mean_frac` = 1/85 and `physical_ok` was false for every hour. *Decided (2026-12-01):* the real
+  density at the bottom level is negligible, so a zero there is not a defect; the non-positive test (mean and
+  members) leaves out the bottom model level (`s13.skip_bottom_level`, default true; Tier R version 4, S13
+  version 2). A Tier R product counted with the other setting is reported unavailable by S13.
 
 #### 8.0d.9 H8: ISR–ionosonde consistency and ISR calibration factor
 

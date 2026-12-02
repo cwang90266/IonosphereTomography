@@ -168,3 +168,42 @@ def station_products(validation: dict, params: dict) -> dict:
         d["h8"] = pd.concat(per, ignore_index=True) if per else pd.DataFrame()
         d["h8_period"] = pd.concat(period, ignore_index=True) if period else pd.DataFrame()
     return prods
+
+
+# ---- references on the model heights (S10, S12; plan 8.0d.5) -----------------------------------------------
+def on_model_heights(ref: dict, z_model) -> tuple[np.ndarray, np.ndarray | None]:
+    """The reference profile (and ISR u_g) log-linearly interpolated to the model heights inside the reference's
+    own coverage M_r (no extrapolation); NaN outside."""
+    z_model = np.asarray(z_model, dtype=float)
+    z, ne = np.asarray(ref["z"], dtype=float), np.asarray(ref["ne"], dtype=float)
+    ok = np.isfinite(ne) & (ne > 0)
+    z, ne = z[ok], ne[ok]
+    if z.size < 2:
+        return np.full(z_model.shape, np.nan), None
+    v = 10 ** np.interp(z_model, z, np.log10(ne), left=np.nan, right=np.nan)
+    u = None
+    if ref.get("u") is not None:
+        uu = np.asarray(ref["u"], dtype=float)[ok]
+        u = np.interp(z_model, z, uu, left=np.nan, right=np.nan)
+    return v, u
+
+
+def cos_masked(a, b, m) -> float:
+    a, b = np.asarray(a)[m], np.asarray(b)[m]
+    na, nb = np.linalg.norm(a), np.linalg.norm(b)
+    return float(a @ b / (na * nb)) if na > 0 and nb > 0 else np.nan
+
+
+def u_iono_at(products: dict, iono_vid: str, t) -> tuple[float, bool]:
+    """(u_iono, floor used) of the calibration period containing t for this ionosonde (else the median)."""
+    p = products.get("h8_period")
+    if p is None or not len(p) or "u_iono_dex" not in p:
+        return 0.05, True
+    io_id = iono_vid.split("@")[0]
+    q = p[p["iono_id"] == io_id]
+    if not len(q):
+        return float(np.nanmedian(p["u_iono_dex"])), False
+    pad = pd.Timedelta(hours=12)
+    hit = q[(pd.to_datetime(q["start_utc"]) - pad <= pd.Timestamp(t)) & (pd.to_datetime(q["end_utc"]) + pad >= pd.Timestamp(t))]
+    r = hit.iloc[0] if len(hit) else q.iloc[0]
+    return float(r["u_iono_dex"]), bool(r.get("u_iono_floor", False))

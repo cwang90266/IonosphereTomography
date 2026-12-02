@@ -115,7 +115,8 @@ class Database:
 
 def extractor_modules(names=None) -> list:
     schema = P.load_schema()
-    mods = [ALL[n] for n in (names or ALL)]
+    # on-demand extractors (e.g. s11b) run only when named explicitly
+    mods = [ALL[n] for n in names] if names else [m for m in ALL.values() if not getattr(m, "ON_DEMAND", False)]
     for m in mods:
         check_module(m, schema)
     tier = {"raw": 0, "R": 1, "M": 2}

@@ -21,8 +21,10 @@ NAME = "reductions"
 DESCRIPTION = "Tier R products per condition and style (postproc/reductions/*.nc): source, size, checks"
 LEVEL = "L3"
 TIER = "R"
-VERSION = 2                                # 2: ray tangent altitude, observation metadata, mean-state TEC, sizes
-PARAMS = ("operator.num_segments", "bands.edges_km", "reductions.quantiles")
+VERSION = 4                                # 2: ray tangent, obs metadata, mean-state TEC, sizes; 3: impacts, S13 stats;
+                                           # 4: non-positive count without the bottom level
+PARAMS = ("operator.num_segments", "bands.edges_km", "reductions.quantiles", "s13.extreme_ne",
+          "s13.waviness_prominence", "s13.members", "s13.skip_bottom_level")
 VALIDATION = ("isr", "ionosonde")          # station locations (references) and the dual_isr_errors check
 NEEDS_DECODE = True
 COLUMNS = {
