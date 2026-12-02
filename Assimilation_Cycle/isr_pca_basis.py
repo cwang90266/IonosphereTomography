@@ -213,10 +213,32 @@ def load_isr_pca_basis(path: str | Path) -> IsrPcaBasis:
         )
 
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+SPLINE_FLAVOR_DEFAULT_GRID_FILES: dict[str, Path] = {
+    "SPLINE_Linear": _REPO_ROOT / "Spline_Basis" / "grid_files" / "grid_h60_dvar_linear_n14_full.json",
+    "SPLINE_log10": _REPO_ROOT / "Spline_Basis" / "grid_files" / "grid_h60_dvar_log10_n14_full.json",
+    "SPLINE_pow1p1": _REPO_ROOT / "Spline_Basis" / "grid_files" / "grid_h60_dvar_pow_alpha1p1_n14_full.json",
+    "SPLINE_pow_2": _REPO_ROOT / "Spline_Basis" / "grid_files" / "grid_h60_dvar_pow_alpha2_n14_full.json",
+}
+"""Default ``grid_file_path`` for each named ``SPLINE_*`` flavor alias
+(2026-12-02 user request, ``Parameterization.SPLINE_STYLE_ALIASES``) --
+the same 4 grid files the ``run_hourly_spline_*_boost_compare.py`` driver
+scripts already each point their own single ``'SPLINE'`` run at, now
+resolved automatically per alias so ``cfg.styles`` can combine several
+flavors (e.g. ``['SPLINE_Linear', 'SPLINE_pow1p1']``) in one run without
+the caller having to look up each flavor's file path by hand. All 4 share
+the same ``h0=60``/``h1=900``/``n=14`` knot range -- only the internal
+knot spacing (``fit_space``) differs -- and all nest inside the one
+shared sample altitude grid every spline driver script already uses
+(``np.arange(60.0, 901.0, 10.0)``), so no per-flavor ``cfg.altitude_grid``
+is needed either."""
+
+
 def resolve_hyper_params_for_style(cfg, style: str, hyper_params: dict | None) -> dict | None:
     """Per-style hyper_params wiring beyond what every style already gets
     from ``hyper_params``/``hyper_params_by_style`` directly -- currently
-    two styles, each a no-op for every other style (and for each other):
+    three cases, each a no-op for every other style (and for each other):
 
     - ``'PCA_1D_10ex_ISR'``: if ``hyper_params`` doesn't already carry a
       ``'PCA'`` and ``cfg.isr_pca_basis_path`` is set, load that basis and
@@ -225,11 +247,19 @@ def resolve_hyper_params_for_style(cfg, style: str, hyper_params: dict | None) -
       ``'grid_file_path'`` and ``cfg.spline_grid_file_path`` is set, merge
       that path in (``Parameterized_EDPSamples`` itself does the actual
       fit against it -- this function only resolves which file to use).
+    - Any ``SPLINE_*`` flavor alias (``SPLINE_Linear``/``SPLINE_log10``/
+      ``SPLINE_pow1p1``/``SPLINE_pow_2``): same as ``'SPLINE'``, but the
+      default (when ``hyper_params`` doesn't already carry a
+      ``'grid_file_path'``) comes from that alias's own entry in
+      :data:`SPLINE_FLAVOR_DEFAULT_GRID_FILES` instead of
+      ``cfg.spline_grid_file_path`` -- each alias already names its own
+      flavor, so no extra cfg field is needed to pick the file.
 
-    In both cases an explicitly-supplied value in ``hyper_params`` takes
-    priority over the configured path. Called by ``ensemble_init.py``,
-    ``package_run.py``, and ``style_sweep.py`` wherever they resolve a
-    style's hyper_params before building a ``Parameterized_EDPSamples``."""
+    In every case an explicitly-supplied value in ``hyper_params`` takes
+    priority over the configured/default path. Called by
+    ``ensemble_init.py``, ``package_run.py``, and ``style_sweep.py``
+    wherever they resolve a style's hyper_params before building a
+    ``Parameterized_EDPSamples``."""
     hp = dict(hyper_params) if hyper_params else {}
     if style == "PCA_1D_10ex_ISR":
         if "PCA" not in hp and getattr(cfg, "isr_pca_basis_path", None) is not None:
@@ -239,6 +269,10 @@ def resolve_hyper_params_for_style(cfg, style: str, hyper_params: dict | None) -
     if style == "SPLINE":
         if "grid_file_path" not in hp and getattr(cfg, "spline_grid_file_path", None) is not None:
             hp["grid_file_path"] = cfg.spline_grid_file_path
+        return hp
+    if style in SPLINE_FLAVOR_DEFAULT_GRID_FILES:
+        if "grid_file_path" not in hp:
+            hp["grid_file_path"] = str(SPLINE_FLAVOR_DEFAULT_GRID_FILES[style])
         return hp
     return hyper_params
 

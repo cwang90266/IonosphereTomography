@@ -455,22 +455,43 @@ class CycleConfig:
     """Path to a cubic B-spline knot-grid file (``Spline_Basis.
     knot_optimization.save_grid_file``'s JSON output, e.g. produced by
     ``Driver_Scripts/optimize_vertical_grid.py``) -- supplies
-    ``hyper_params['grid_file_path']`` for the ``'SPLINE'`` style wherever
-    it's resolved (``isr_pca_basis.resolve_hyper_params_for_style``),
+    ``hyper_params['grid_file_path']`` for the literal ``'SPLINE'`` style
+    wherever it's resolved (``isr_pca_basis.resolve_hyper_params_for_style``),
     unless ``hyper_params``/``hyper_params_by_style`` already supplies
     ``'grid_file_path'`` explicitly (that takes priority). ``None``
     (default): no effect on any other style; using ``'SPLINE'`` without
     this set and without an explicit ``'grid_file_path'`` raises (see
     ``Parameterization.Parameterized_EDPSamples``).
 
+    **Named flavor aliases, for combining several spline flavors in one
+    run (2026-12-02 user request)**: ``cfg.styles`` can also include any of
+    ``'SPLINE_Linear'``/``'SPLINE_log10'``/``'SPLINE_pow1p1'``/
+    ``'SPLINE_pow_2'`` (``Parameterization.SPLINE_STYLE_ALIASES``) --
+    mechanically identical to ``'SPLINE'`` (same
+    ``EDP_Parameterization(style='SPLINE', ...)`` code path), but each
+    resolves its *own* default grid file automatically
+    (``isr_pca_basis.SPLINE_FLAVOR_DEFAULT_GRID_FILES`` -- the same 4
+    files the single-flavor ``run_hourly_spline_*_boost_compare.py``
+    driver scripts already each point one ``'SPLINE'`` run at), so this
+    field doesn't need to be set at all just to use them, and
+    ``cfg.styles = ['SPLINE_Linear', 'SPLINE_pow1p1']`` works in one call.
+    The distinct names exist only to avoid a style-keyed-dict collision
+    (``parameterizations[style]`` etc. in ``package_run.py``) if two
+    flavors shared the bare name ``'SPLINE'`` -- they do NOT need a
+    different ``cfg.altitude_grid``: all 4 flavors' own internal knot
+    grids share the same ``h0=60``/``h1=900``/``n=14``, so one shared
+    sample altitude grid already covers every flavor (see below).
+
     **Same altitude-grid gotcha as ``isr_pca_basis_path`` above**: the
     grid file's own ``h0``/``h1`` (currently 60-900 km, deliberately below
     the production default of 90-900 km -- see
     ``Documentation/Spline_Basis_Knot_Optimization_Plan.md`` §1.3a) must be
     covered by whatever ``EDPSamples`` altitude range the cycle actually
-    uses; a run using ``'SPLINE'`` needs ``cfg.altitude_grid`` extended
-    down to the grid file's ``h0`` (e.g. ``np.arange(60.0, 901.0, 10.0)``),
-    not left at ``default_altitude_grid()``'s 90 km floor."""
+    uses; a run using ``'SPLINE'`` (or any flavor alias) needs
+    ``cfg.altitude_grid`` extended down to the grid file's ``h0`` (e.g.
+    ``np.arange(60.0, 901.0, 10.0)``), not left at
+    ``default_altitude_grid()``'s 90 km floor -- one such grid already
+    works for every flavor at once."""
 
     # --- Per-RO/IGS impact vectors (on by default; Impact_Vector_Plan.md Section 10) ---
     compute_impact_vectors: bool = True

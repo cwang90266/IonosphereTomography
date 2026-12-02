@@ -61,6 +61,15 @@ DEFAULT_LINEARIZATION_BY_STYLE: dict[str, Linearization] = {
     "PCA_1D_pow": "iterated",
     "PCA_3D_pow": "iterated",
     "SPLINE": "iterated",
+    # Named grid-flavor aliases for 'SPLINE' (2026-12-02 user request,
+    # Parameterization.py's SPLINE_STYLE_ALIASES) -- same nonlinear
+    # treatment as the base style; `default_for_style`'s own ("iterated")
+    # fallback already covered these before this entry existed, so this
+    # is explicit-for-clarity, not a behavior change.
+    "SPLINE_Linear": "iterated",
+    "SPLINE_log10": "iterated",
+    "SPLINE_pow1p1": "iterated",
+    "SPLINE_pow_2": "iterated",
 }
 
 

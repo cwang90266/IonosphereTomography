@@ -174,3 +174,38 @@ class TestResolveHyperParamsForStyle:
         assert "PCA" in hp and "PCA_mean" in hp
         assert hp["some_other_key"] == 1
         np.testing.assert_allclose(hp["PCA"], basis.PCA)
+
+
+class TestSplineFlavorDefaultGridFiles:
+    """2026-12-02 user request: each named SPLINE_* flavor alias auto
+    -resolves its own default grid file, so cfg.styles can combine
+    several flavors without the caller looking up a grid_file_path by
+    hand for each one."""
+
+    def test_has_exactly_the_four_expected_aliases(self):
+        assert set(ipb.SPLINE_FLAVOR_DEFAULT_GRID_FILES) == {
+            "SPLINE_Linear", "SPLINE_log10", "SPLINE_pow1p1", "SPLINE_pow_2",
+        }
+
+    def test_every_default_grid_file_exists_on_disk(self):
+        for path in ipb.SPLINE_FLAVOR_DEFAULT_GRID_FILES.values():
+            assert path.is_file(), f"missing default spline grid file: {path}"
+
+    @pytest.mark.parametrize("alias", list(ipb.SPLINE_FLAVOR_DEFAULT_GRID_FILES))
+    def test_resolve_fills_in_the_default_when_absent(self, alias):
+        cfg = _FakeCfg()
+        hp = ipb.resolve_hyper_params_for_style(cfg, alias, None)
+        assert hp["grid_file_path"] == str(ipb.SPLINE_FLAVOR_DEFAULT_GRID_FILES[alias])
+
+    def test_resolve_leaves_an_explicit_grid_file_path_untouched(self):
+        cfg = _FakeCfg()
+        hp = ipb.resolve_hyper_params_for_style(cfg, "SPLINE_pow1p1", {"grid_file_path": "/custom/path.json"})
+        assert hp["grid_file_path"] == "/custom/path.json"
+
+    def test_noop_for_the_bare_spline_style(self):
+        """The literal 'SPLINE' style keeps its own existing
+        cfg.spline_grid_file_path wiring, untouched by the new aliases'
+        default-file lookup."""
+        cfg = _FakeCfg()
+        hp = ipb.resolve_hyper_params_for_style(cfg, "SPLINE", {})
+        assert "grid_file_path" not in hp

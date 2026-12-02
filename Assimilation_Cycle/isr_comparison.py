@@ -440,6 +440,30 @@ def _draw_ionosonde_profile_overlay(
                  linewidth=1.5, zorder=6, label=f"{label_prefix} median EDP")
 
 
+def _electron_density_xlim(
+    *arrays: np.ndarray | None, pad_factor: float = 1.25,
+) -> tuple[float, float] | None:
+    """``(0, pad_factor * peak)`` over every finite value in the given
+    arrays (``None``/empty/all-NaN arrays ignored), or ``None`` if nothing
+    finite was given at all.
+
+    Used by the cross-style ISR comparison plots (2026-12-02 user
+    request) to set an explicit x-axis limit from only the *mean*/
+    *median* curves actually drawn (ISR's own profile, the ionosonde
+    median, and each style's prior/analysis mean) -- not from any shaded
+    confidence band's outer edge, which can run unphysically large at
+    ISR's topside altitude gates and otherwise stretches the default
+    matplotlib autoscale far past where the real data sits."""
+    vals = [np.asarray(a, dtype=float) for a in arrays if a is not None]
+    vals = [a for a in vals if a.size and np.any(np.isfinite(a))]
+    if not vals:
+        return None
+    peak = max(float(np.nanmax(a)) for a in vals)
+    if not np.isfinite(peak) or peak <= 0:
+        return None
+    return 0.0, pad_factor * peak
+
+
 def nearest_isr_profile(isr: IsrDataset, target_time) -> tuple[pd.Timestamp, np.ndarray] | None:
     """Nearest-in-time ISR profile to ``target_time`` -- returns
     ``(timestamp, density)`` on ``isr.altitude``'s native gates, or
@@ -656,10 +680,21 @@ def plot_isr_nearest_point_comparison_cross_style(
     station_name: str = "ISR", ax=None, figsize=(7, 8),
 ):
     """Cross-style version of :func:`plot_isr_nearest_point_comparison`:
-    every style's analysis mean overlaid (forecast dropped from this view
-    to keep it legible -- the per-style plot already covers forecast),
-    for one batch. Same ISR profile shown once (identical real data
-    regardless of style)."""
+    every style's analysis mean overlaid, for one batch, plus a single
+    prior/forecast reference curve (2026-12-02 user request -- dropped
+    from this view when it was first built "to keep it legible", since
+    every style starts this batch from essentially the same pre-update
+    ensemble; taken from whichever style's match comes first, same
+    "shown once" convention already used below for the style-independent
+    ISR/ionosonde data). Same ISR profile shown once (identical real data
+    regardless of style).
+
+    The x-axis is explicitly limited to 1.25x the highest value among the
+    plotted ISR/ionosonde/prior/analysis *mean* curves (2026-12-02 user
+    request, :func:`_electron_density_xlim`) -- not the default
+    matplotlib autoscale, which otherwise stretches to whatever the ISR
+    confidence band's upper edge reaches (unphysically large at its
+    topside altitude gates)."""
     if ax is None:
         _, ax = plt.subplots(figsize=figsize)
 
@@ -667,10 +702,15 @@ def plot_isr_nearest_point_comparison_cross_style(
     isr_density_min = isr_density_max = isr_n_profiles = None
     ionosonde_nmF2 = ionosonde_hmF2 = None
     ionosonde_profile = None
+    forecast_mean = None
+    analysis_means = []
     for style, match in matches_by_style.items():
         color = _color_for_style(style)
         a_mean = match.analysis_profile.mean(axis=-1)
+        analysis_means.append(a_mean)
         ax.plot(a_mean, model_altitude, color=color, label=f"{style} analysis")
+        if forecast_mean is None:
+            forecast_mean = match.forecast_profile.mean(axis=-1)
         if isr_density is None and match.isr_density is not None:
             isr_density, isr_time = match.isr_density, match.isr_time
             isr_density_min, isr_density_max = match.isr_density_min, match.isr_density_max
@@ -690,10 +730,21 @@ def plot_isr_nearest_point_comparison_cross_style(
         ax.text(0.5, 0.02, "no ISR profile near this batch", ha="center", va="bottom",
                  transform=ax.transAxes, fontsize=8)
 
+    if forecast_mean is not None:
+        ax.plot(forecast_mean, model_altitude, color="0.4", linestyle=":", linewidth=1.5,
+                 label="prior (forecast) mean", zorder=4)
+
     _draw_ionosonde_profile_overlay(ax, ionosonde_profile)
     if ionosonde_nmF2 is not None and len(ionosonde_nmF2):
         ax.scatter(ionosonde_nmF2, ionosonde_hmF2, color="red", marker="o",
                     s=28, zorder=6, label="ionosonde NmF2 @ hmF2")
+
+    xlim = _electron_density_xlim(
+        isr_density, ionosonde_profile.median if ionosonde_profile is not None else None,
+        forecast_mean, *analysis_means,
+    )
+    if xlim is not None:
+        ax.set_xlim(xlim)
 
     ax.set_xlabel("Electron density (m$^{-3}$)")
     ax.set_ylabel("Altitude (km)")
@@ -814,7 +865,20 @@ def plot_isr_range_comparison_cross_style(
     styles' per-batch analysis lines over the same ISR range band,
     color-coded by style (not by batch) -- the most direct visual answer
     to "which style's analysis best tracks the real ISR-observed range
-    over the whole cycle"."""
+    over the whole cycle" -- plus one prior/forecast line per batch
+    (2026-12-02 user request; this plot never showed prior/forecast at
+    all before, not even in its single-style version). Since the prior
+    going into a given batch is essentially the same pre-update ensemble
+    regardless of style, each batch's prior line is drawn once, from
+    whichever style's match for that batch comes first (same convention
+    as the cross-style nearest-point plot).
+
+    The x-axis is explicitly limited to 1.25x the highest value among the
+    mean ISR density over the window, the ionosonde median, and every
+    plotted prior/analysis mean curve (2026-12-02 user request,
+    :func:`_electron_density_xlim`) -- not the default matplotlib
+    autoscale, which otherwise stretches to the ISR range band's upper
+    edge (unphysically large at its topside altitude gates)."""
     if ax is None:
         _, ax = plt.subplots(figsize=figsize)
 
@@ -827,6 +891,7 @@ def plot_isr_range_comparison_cross_style(
         _draw_isr_confidence_band(ax, isr.altitude, lo, hi, n_profiles,
                                    max_alpha=0.35 if n_profiles is not None else 0.15,
                                    label=f"ISR range (n={window.shape[1]} hours)")
+    isr_mean_in_window = np.nanmean(window, axis=1) if window.size else None
 
     ionosonde_nmF2, ionosonde_hmF2 = ionosonde_points_in_window(ionosonde, cycle_start, cycle_end)
     ionosonde_profile = ionosonde_profile_window_stats(ionosonde, cycle_start, cycle_end, percentile)
@@ -835,12 +900,35 @@ def plot_isr_range_comparison_cross_style(
         ax.scatter(ionosonde_nmF2, ionosonde_hmF2, color="red", marker="o",
                     s=20, zorder=6, label="ionosonde NmF2 @ hmF2")
 
+    # One representative match per batch (first style encountered), for
+    # the per-batch prior/forecast line below.
+    prior_match_by_batch: dict[int, BatchIsrMatch] = {}
+    for matches in matches_by_style.values():
+        for match in matches:
+            prior_match_by_batch.setdefault(match.batch_index, match)
+
+    analysis_means = []
     for style, matches in matches_by_style.items():
         color = _color_for_style(style)
         for j, match in enumerate(sorted(matches, key=lambda m: m.batch_index)):
             a_mean = match.analysis_profile.mean(axis=-1)
+            analysis_means.append(a_mean)
             ax.plot(a_mean, model_altitude, color=color, alpha=0.7,
                      label=f"{style} analysis" if j == 0 else None)
+
+    forecast_means = []
+    for j, batch_index in enumerate(sorted(prior_match_by_batch)):
+        f_mean = prior_match_by_batch[batch_index].forecast_profile.mean(axis=-1)
+        forecast_means.append(f_mean)
+        ax.plot(f_mean, model_altitude, color="0.4", linestyle=":", linewidth=1.2, alpha=0.7,
+                 label="prior (forecast)" if j == 0 else None)
+
+    xlim = _electron_density_xlim(
+        isr_mean_in_window, ionosonde_profile.median if ionosonde_profile is not None else None,
+        *forecast_means, *analysis_means,
+    )
+    if xlim is not None:
+        ax.set_xlim(xlim)
 
     ax.set_xlabel("Electron density (m$^{-3}$)")
     ax.set_ylabel("Altitude (km)")
@@ -1235,7 +1323,15 @@ def replot_isr_comparison_tree(
             if cycle_start is None:
                 cycle_start, cycle_end = recon.cycle_start, recon.cycle_end
 
-        if len(matches_by_style) > 1 and model_altitude is not None:
+        if matches_by_style and model_altitude is not None:
+            # No `len(...) > 1` restriction (2026-12-02 fix, found while
+            # generating a real example plot): package_run.py's own
+            # inline cross-style block (the one that writes these PNGs
+            # during a live run) writes them for a single-style run too,
+            # just like any other -- the old `> 1` guard here made this
+            # function silently skip re-regenerating (hence leave stale,
+            # pre-fix PNGs behind) for any single-style run family, such
+            # as the SPLINE-only driver scripts.
             cross_dir = run_dir / f"{label}_isr_comparison_cross_style"
             written.extend(_write_isr_comparison_cross_style_plots(
                 matches_by_style, isr, model_altitude, cross_dir, ionosonde=ionosonde,

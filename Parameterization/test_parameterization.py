@@ -1085,3 +1085,92 @@ class TestSplineStyleNetCDFRoundTrip:
         pes2 = P.Parameterized_EDPSamples.fromNetCDF(str(tmp_path / "pes.nc"))
         assert pes2.Parameterization.hyper_params["Spline_alpha"] == 3.0
         assert pes2.Parameterization.hyper_params["Spline_fit_space"] == "pow"
+
+
+class TestSplineStyleFlavorAliases:
+    """2026-12-02 user request: named aliases (SPLINE_Linear/SPLINE_log10/
+    SPLINE_pow1p1/SPLINE_pow_2) so several spline flavors can share one
+    cfg.styles list/run without colliding on the bare 'SPLINE' name --
+    each alias must behave identically to 'SPLINE' (same underlying
+    EDP_Parameterization(style='SPLINE', ...) code path), while keeping
+    its own distinct name for display/attrs/output file naming."""
+
+    def test_is_spline_style_recognizes_every_alias_and_the_base_style(self):
+        assert P.is_spline_style("SPLINE")
+        for alias in P.SPLINE_STYLE_ALIASES:
+            assert P.is_spline_style(alias)
+        assert not P.is_spline_style("ANCHOR")
+        assert not P.is_spline_style("PCA_3D_10ex")
+
+    @pytest.mark.parametrize("alias", list(P.SPLINE_STYLE_ALIASES))
+    def test_alias_reconstructs_identically_to_bare_spline(self, rng, tmp_path, alias):
+        edp = _chapman_like_edpsamples(rng, n_sample=20)
+        grid_file = _write_spline_grid_file(tmp_path / "grid.json", SPLINE_GRID_KM)
+
+        pes_base = P.Parameterized_EDPSamples(
+            edp, style="SPLINE", hyper_params={"grid_file_path": str(grid_file)},
+        )
+        pes_alias = P.Parameterized_EDPSamples(
+            edp, style=alias, hyper_params={"grid_file_path": str(grid_file)},
+        )
+
+        np.testing.assert_array_equal(
+            pes_base.EDPSamples["param_vec"].to_numpy(), pes_alias.EDPSamples["param_vec"].to_numpy(),
+        )
+        d_base = pes_base.Parameterization.get_density(pes_base.EDPSamples["param_vec"].to_numpy())
+        d_alias = pes_alias.Parameterization.get_density(pes_alias.EDPSamples["param_vec"].to_numpy())
+        np.testing.assert_array_equal(d_base, d_alias)
+
+    @pytest.mark.parametrize("alias", list(P.SPLINE_STYLE_ALIASES))
+    def test_alias_name_preserved_for_display_and_attrs(self, rng, tmp_path, alias):
+        edp = _chapman_like_edpsamples(rng, n_sample=10)
+        grid_file = _write_spline_grid_file(tmp_path / "grid.json", SPLINE_GRID_KM)
+        pes = P.Parameterized_EDPSamples(edp, style=alias, hyper_params={"grid_file_path": str(grid_file)})
+
+        assert pes.style == alias
+        assert pes.Parameterization.style == "SPLINE"   # translated at the EDP_Parameterization boundary
+        assert pes.EDPSamples.attrs["Parameterization_style"] == alias
+
+    @pytest.mark.parametrize("alias", list(P.SPLINE_STYLE_ALIASES))
+    def test_alias_missing_grid_file_path_raises_with_its_own_name(self, rng, alias):
+        edp = _chapman_like_edpsamples(rng, n_sample=5)
+        with pytest.raises(ValueError, match=alias):
+            P.Parameterized_EDPSamples(edp, style=alias, hyper_params={})
+
+    def test_two_flavors_coexist_from_the_same_edp_samples(self, rng, tmp_path):
+        """The actual scenario motivating these aliases: two different
+        spline flavors built from the SAME shared EDPSamples/altitude
+        grid in what would be one run's style loop, without either one's
+        hyper_params/attrs bleeding into the other."""
+        edp = _chapman_like_edpsamples(rng, n_sample=15)
+        grid_linear = _write_spline_grid_file(tmp_path / "grid_linear.json", SPLINE_GRID_KM, fit_space="linear")
+        grid_log10 = _write_spline_grid_file(tmp_path / "grid_log10.json", SPLINE_GRID_KM, fit_space="log10")
+
+        pes_linear = P.Parameterized_EDPSamples(
+            edp, style="SPLINE_Linear", hyper_params={"grid_file_path": str(grid_linear)},
+        )
+        pes_log10 = P.Parameterized_EDPSamples(
+            edp, style="SPLINE_log10", hyper_params={"grid_file_path": str(grid_log10)},
+        )
+
+        assert pes_linear.style == "SPLINE_Linear"
+        assert pes_log10.style == "SPLINE_log10"
+        assert pes_linear.Parameterization.hyper_params["Spline_fit_space"] == "linear"
+        assert pes_log10.Parameterization.hyper_params["Spline_fit_space"] == "log10"
+        assert not np.allclose(
+            pes_linear.EDPSamples["param_vec"].to_numpy(), pes_log10.EDPSamples["param_vec"].to_numpy(),
+        )
+
+    def test_round_trips_through_netcdf_keeping_its_alias(self, rng, tmp_path):
+        edp = _chapman_like_edpsamples(rng, n_sample=12)
+        grid_file = _write_spline_grid_file(tmp_path / "grid.json", SPLINE_GRID_KM)
+        pes = P.Parameterized_EDPSamples(
+            edp, style="SPLINE_pow1p1", hyper_params={"grid_file_path": str(grid_file)},
+        )
+        pes.saveNetCDF(str(tmp_path / "pes.nc"))
+        pes2 = P.Parameterized_EDPSamples.fromNetCDF(str(tmp_path / "pes.nc"))
+
+        assert pes2.style == "SPLINE_pow1p1"
+        np.testing.assert_array_equal(
+            pes.EDPSamples["param_vec"].to_numpy(), pes2.EDPSamples["param_vec"].to_numpy(),
+        )
