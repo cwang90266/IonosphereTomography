@@ -28,6 +28,7 @@ boto3 = "*"
 wget = "*"
 global-land-mask = "*"
 iri2020 = {editable = true, path = "./iri2020_new"}
+pyarrow = "*"
 
 [dev-packages]
 
