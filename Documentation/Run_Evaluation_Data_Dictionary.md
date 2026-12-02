@@ -91,6 +91,22 @@ H2-H3: RO profiles and TEC rays assimilated in the hour (RO, IGS), and the RO se
 | `max_receiver_share` |  | largest share of the RO profiles from one receiver |
 | `max_receiver` |  | that receiver |
 
+## Table `convergence` (level L3, version 1)
+
+S6: fraction of batches converged per style (from the style-comparison plot for existing runs)
+
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  |  |
+| `style` |  |  |
+| `n_batches` |  | saved ensemble batches of the style |
+| `converged_rate` |  | fraction of batches converged (one batch: 0 or 1) |
+| `converged_rate_relative` |  | for several batches: rate relative to the best style (axis scale unknown) |
+| `bar_height` |  | measured bar height as a fraction of the axes height (1/1.05 = the largest bar) |
+| `n_bars` |  | bars found in the panel |
+| `source` |  | plot (one batch) \| plot_relative (several batches) |
+| `style_order` |  | mode_timing (slot order taken from mode_timing.csv) |
+
 ## Table `ray_geometry` (level L2, version 1)
 
 H5-H7 hour summaries: ROI path fraction, lowest tangent altitude, tangent check
@@ -275,7 +291,7 @@ H9 spectra: singular values of H_J S (TECU), per region
 | `obs_set` |  |  |
 | `singular_values_tecu` | TECU | descending list of hat s_i >= the floor |
 
-## Table `reductions` (level L3, version 1)
+## Table `reductions` (level L3, version 2)
 
 Tier R products per condition and style (postproc/reductions/*.nc): source, size, checks
 
@@ -309,37 +325,184 @@ Files written to postproc/ (for the 'to archive' list)
 | `sha256` |  |  |
 | `bytes` |  |  |
 
-## Table `peaks` (level L3, version 1)
+## Table `ensemble_info` (level L3, version 1)
 
-NmF2, hmF2, NmE, hmE of forecast, analysis, ISR and ionosonde per condition, style and batch
+S1: state dimension, ensemble size, number of batches
 
-Parameters: `peaks.e_bottom_km` (default 90.0 km), `peaks.e_top_km` (default 150.0 km), `peaks.f_top_km` (default 450.0 km), `peaks.e_valley_top_km` (default 200.0 km), `peaks.e_valley_ratio` (default 1.0).
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  |  |
+| `style` |  |  |
+| `n_state` |  | dimension of the style's state vector (missing for npz-based products) |
+| `n_members` |  | ensemble size (missing for npz-based products) |
+| `n_batches` |  | assimilation batches in the hour |
+| `source` |  | source of the Tier R product: raw \| npz |
+
+## Table `tec_stats` (level L3, version 1)
+
+S2-S5: TEC residual summaries, pooled RMSE/bias/relative errors by tangent-altitude region
+
+Parameters: `bands.edges_km` (default [150.0, 450.0] km), `peaks.e_bottom_km` (default 90.0 km), `tec.rel_floor_tecu` (default 1.0 TECU), `summary.percentiles` (default [10.0, 50.0, 90.0] %).
+
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  |  |
+| `style` |  |  |
+| `source` |  | raw \| npz |
+| `n_batches` |  |  |
+| `prediction` |  | own_batch (Y_f/Y_a) \| prior_final (npz: Y_prior/Y_final) |
+| `resid_{f,a}_*` | TECU | S2/S3 summary of d over the RO rays (n, min, p10, median, mean, p90, max) |
+| `{n,rmse,bias}_{f,a}_<region>` | TECU | S4 pooled over the RO rays of the region (E, F, total) |
+| `rmse_ratio_<region>` |  | rmse_a / rmse_f |
+| `relrmse_{f,a}_<region>` | % | S5 relative RMSE (absolute-TEC rays with y >= tec.rel_floor_tecu) |
+| `relbias_{f,a}_<region>` | % | S5 relative bias |
+| `nrmse_{f,a}_<region>` | % | S5 normalised RMSE: 100 rmse / rms(y) |
+| `n_below_floor_<region>` |  | rays excluded from relrmse by the floor |
+| `spread_{f,a}_median` | TECU | median ensemble spread of the predicted TEC (raw products only) |
+| `{n,rmse,bias}_{f,a}_igs` | TECU | IGS rays, pooled (total only) |
+| `ro_profile_rmse_{f,a}_total_*` | TECU | summary over RO profiles of the per-profile total RMSE |
+
+### Detail table `ro_tec_stats` (written by `tec_stats`)
+
+S4/S5 per RO profile and region
+
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  |  |
+| `style` |  |  |
+| `obs_label` |  |  |
+| `region` |  | E, F, total |
+| `n` |  | rays |
+| `rmse_f` | TECU |  |
+| `rmse_a` | TECU |  |
+| `bias_f` | TECU |  |
+| `bias_a` | TECU |  |
+| `relrmse_f` | % |  |
+| `relrmse_a` | % |  |
+| `nrmse_f` | % |  |
+| `nrmse_a` | % |  |
+| `n_below_floor` |  |  |
+
+## Table `edp_stats` (level L3, version 2)
+
+S7/S7u/S8: EDP errors vs ISR, calibrated ISR and ionosonde, per band (batch-reduced)
+
+Parameters: `bands.edges_km` (default [150.0, 450.0] km), `peaks.e_top_km` (default 150.0 km), `peaks.f_top_km` (default 450.0 km), `edp.isr_max_dt_min` (default 30.0 min), `edp.iono_bottomside_only` (default True), `edp.gate_weighting` (default none), `summary.batch_reduce` (default mean), `isr.reliable_rel_sigma` (default 0.3), `isr.rel_sigma_floor` (default 0.05), `isr.fill_interior_policy` (default drop_all), `validation.iono_match_max_dt_min` (default 30.0 min), `validation.isr_calibration_mode` (default per_period), `validation.period_gap_days` (default 7.0 day).
 
 Validation data: isr, ionosonde.
 
 | Column | Unit | Description |
 |---|---|---|
-| `condition` |  | boosted or no_boost |
-| `style` |  | parameterization style |
-| `batch_index` |  | assimilation batch within the hour |
-| `station_code` |  | validation station code at the run centre ('' if none) |
-| `isr_time` | UTC | time of the ISR profile matched to the batch midpoint |
-| `isr_time_delta_min` | min | \|ISR profile time - batch midpoint\| |
-| `ionosonde_time_delta_min` | min | \|ionosonde time - reference time\| |
-| `NmF2_ionosonde` | m-3 | ionosonde NmF2 nearest in time |
-| `hmF2_ionosonde` | km | ionosonde hmF2 nearest in time |
-| `NmF2_forecast` | m-3 | F2 peak density of the forecast ensemble mean (on ISR gates; model grid if no ISR) |
-| `hmF2_forecast` | km | F2 peak height of the forecast ensemble mean |
-| `NmE_forecast` | m-3 | E peak density of the forecast ensemble mean (version-1 valley criterion) |
-| `hmE_forecast` | km | E peak height of the forecast ensemble mean |
-| `NmF2_analysis` | m-3 | F2 peak density of the analysis ensemble mean (on ISR gates; model grid if no ISR) |
-| `hmF2_analysis` | km | F2 peak height of the analysis ensemble mean |
-| `NmE_analysis` | m-3 | E peak density of the analysis ensemble mean (version-1 valley criterion) |
-| `hmE_analysis` | km | E peak height of the analysis ensemble mean |
-| `NmF2_isr` | m-3 | F2 peak density of the ISR profile (on ISR gates; model grid if no ISR) |
-| `hmF2_isr` | km | F2 peak height of the ISR profile |
-| `NmE_isr` | m-3 | E peak density of the ISR profile (version-1 valley criterion) |
-| `hmE_isr` | km | E peak height of the ISR profile |
+| `condition` |  |  |
+| `style` |  |  |
+| `station` |  | validation station code |
+| `reference` |  | isr \| isr_cal \| iono |
+| `band` |  | all, E, F, topside |
+| `source` |  | raw \| npz (Tier R source) |
+| `n_batches_used` |  | batches with a matched reference profile |
+| `n` |  | gates (mean over batches) |
+| `<measure>_f` |  | forecast: bias_log, rmse_log (dex), rmse_lin (m-3), relrmse (%), chi_log, frac_within_2u, rmse_log_reliable (ISR only), shape_bias, shape_rmse, shape_rmse_log (S8) |
+| `<measure>_a` |  | analysis: bias_log, rmse_log (dex), rmse_lin (m-3), relrmse (%), chi_log, frac_within_2u, rmse_log_reliable (ISR only), shape_bias, shape_rmse, shape_rmse_log (S8) |
+| `d_<measure>` |  | analysis minus forecast |
+| `rmse_log_ratio` |  | rmse_log_a / rmse_log_f |
+
+### Detail table `edp_stats_batch` (written by `edp_stats`)
+
+S7/S7u/S8 per batch
+
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  |  |
+| `style` |  |  |
+| `station` |  | validation station code |
+| `reference` |  | isr \| isr_cal \| iono |
+| `band` |  | all, E, F, topside |
+| `source` |  | raw \| npz (Tier R source) |
+| `batch_index` |  |  |
+| `ref_time` | UTC | time of the reference profile |
+| `ref_dt_min` | min | \|reference time - batch midpoint\| |
+| `calibration_factor` |  | c applied (isr_cal) |
+| `n` |  | gates |
+| `<measure>_f` |  | forecast: bias_log, rmse_log (dex), rmse_lin (m-3), relrmse (%), chi_log, frac_within_2u, rmse_log_reliable (ISR only), shape_bias, shape_rmse, shape_rmse_log (S8) |
+| `<measure>_a` |  | analysis: bias_log, rmse_log (dex), rmse_lin (m-3), relrmse (%), chi_log, frac_within_2u, rmse_log_reliable (ISR only), shape_bias, shape_rmse, shape_rmse_log (S8) |
+
+## Table `peaks` (level L3, version 2)
+
+S9: NmF2, hmF2, NmE, hmE of forecast, analysis and references (ISR, calibrated ISR, ionosonde), errors
+
+Parameters: `peaks.e_bottom_km` (default 90.0 km), `peaks.e_top_km` (default 150.0 km), `peaks.f_top_km` (default 450.0 km), `peaks.e_valley_top_km` (default 200.0 km), `peaks.e_min_prominence_dex` (default 0.05 dex), `edp.isr_max_dt_min` (default 30.0 min), `edp.iono_bottomside_only` (default True), `isr.fill_interior_policy` (default drop_all), `isr.rel_sigma_floor` (default 0.05), `validation.iono_match_max_dt_min` (default 30.0 min), `validation.isr_calibration_mode` (default per_period), `validation.period_gap_days` (default 7.0 day).
+
+Validation data: isr, ionosonde.
+
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  |  |
+| `style` |  |  |
+| `batch_index` |  |  |
+| `station` |  |  |
+| `reference` |  | isr \| isr_cal \| iono |
+| `ref_time` | UTC |  |
+| `ref_dt_min` | min |  |
+| `source` |  | raw \| npz |
+| `NmF2_obs` | m-3 / km / - | S9 NmF2 of the reference profile |
+| `NmF2_f` | m-3 / km / - | S9 NmF2 of the forecast mean on the reference gates |
+| `NmF2_a` | m-3 / km / - | S9 NmF2 of the analysis mean on the reference gates |
+| `hmF2_obs` | m-3 / km / - | S9 hmF2 of the reference profile |
+| `hmF2_f` | m-3 / km / - | S9 hmF2 of the forecast mean on the reference gates |
+| `hmF2_a` | m-3 / km / - | S9 hmF2 of the analysis mean on the reference gates |
+| `f_peak_type_obs` | m-3 / km / - | S9 f_peak_type of the reference profile |
+| `f_peak_type_f` | m-3 / km / - | S9 f_peak_type of the forecast mean on the reference gates |
+| `f_peak_type_a` | m-3 / km / - | S9 f_peak_type of the analysis mean on the reference gates |
+| `NmE_obs` | m-3 / km / - | S9 NmE of the reference profile |
+| `NmE_f` | m-3 / km / - | S9 NmE of the forecast mean on the reference gates |
+| `NmE_a` | m-3 / km / - | S9 NmE of the analysis mean on the reference gates |
+| `hmE_obs` | m-3 / km / - | S9 hmE of the reference profile |
+| `hmE_f` | m-3 / km / - | S9 hmE of the forecast mean on the reference gates |
+| `hmE_a` | m-3 / km / - | S9 hmE of the analysis mean on the reference gates |
+| `e_peak_type_obs` | m-3 / km / - | S9 e_peak_type of the reference profile |
+| `e_peak_type_f` | m-3 / km / - | S9 e_peak_type of the forecast mean on the reference gates |
+| `e_peak_type_a` | m-3 / km / - | S9 e_peak_type of the analysis mean on the reference gates |
+| `e_prominence_dex_obs` | m-3 / km / - | S9 e_prominence_dex of the reference profile |
+| `e_prominence_dex_f` | m-3 / km / - | S9 e_prominence_dex of the forecast mean on the reference gates |
+| `e_prominence_dex_a` | m-3 / km / - | S9 e_prominence_dex of the analysis mean on the reference gates |
+| `dhmF2_f` | km / dex / % | error vs the reference |
+| `dhmF2_a` | km / dex / % | error vs the reference |
+| `dlogNmF2_f` | km / dex / % | error vs the reference |
+| `dlogNmF2_a` | km / dex / % | error vs the reference |
+| `relNmF2_f` | km / dex / % | error vs the reference |
+| `relNmF2_a` | km / dex / % | error vs the reference |
+| `dhmE_f` | km / dex / % | error vs the reference |
+| `dhmE_a` | km / dex / % | error vs the reference |
+| `dlogNmE_f` | km / dex / % | error vs the reference |
+| `dlogNmE_a` | km / dex / % | error vs the reference |
+| `relNmE_f` | km / dex / % | error vs the reference |
+| `relNmE_a` | km / dex / % | error vs the reference |
+| `e_type_match_{f,a}` |  | e_peak_type of model and reference agree |
+
+### Detail table `peaks_grid` (written by `peaks`)
+
+S9 grid peaks: model profiles on the model heights at each reference point
+
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  |  |
+| `style` |  |  |
+| `batch_index` |  |  |
+| `reference` |  | center or station code |
+| `NmF2_f` |  |  |
+| `NmF2_a` |  |  |
+| `hmF2_f` |  |  |
+| `hmF2_a` |  |  |
+| `f_peak_type_f` |  |  |
+| `f_peak_type_a` |  |  |
+| `NmE_f` |  |  |
+| `NmE_a` |  |  |
+| `hmE_f` |  |  |
+| `hmE_a` |  |  |
+| `e_peak_type_f` |  |  |
+| `e_peak_type_a` |  |  |
+| `e_prominence_dex_f` |  |  |
+| `e_prominence_dex_a` |  |  |
 
 ## Validation-level tables (version 1)
 
@@ -471,3 +634,10 @@ H8 per station and calibration period
 | `context.sza_night_min_deg` | 100.0 | deg | no | context - night when the solar zenith angle is at least this (terminator in between) |
 | `h1.launch_gap_min` | 60.0 | min | no | H1 - an hour starting more than this after all earlier hours of the run ended begins a new launch (driver process) |
 | `reductions.quantiles` | [5.0, 50.0, 95.0] | % | yes | Tier R - ensemble quantiles stored for the profiles at each reference point |
+| `peaks.e_min_prominence_dex` | 0.05 | dex | no | S9 - minimum prominence of a local maximum in the E range above the valley (up to peaks.e_valley_top_km) to count as an E layer |
+| `edp.isr_max_dt_min` | 30.0 | min | no | S7-S9 - maximum time difference between a batch midpoint and the matched reference profile |
+| `edp.iono_bottomside_only` | True |  | no | S7-S9 - use only ionosonde gates at or below the profile's hmF2 |
+| `edp.gate_weighting` | none |  | no | S7 - gate weighting (none = equal weights) |
+| `summary.batch_reduce` | mean |  | no | S7/S8 L3 scalars from per-batch values: mean or last |
+| `isr.reliable_rel_sigma` | 0.3 |  | no | S7u - gates with 0 < sigma/Ne <= this are reliable (rmse_log_reliable) |
+| `tec.rel_floor_tecu` | 1.0 | TECU | no | S5 - rays with measured TEC below this are excluded from the relative error |

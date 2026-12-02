@@ -21,7 +21,7 @@ NAME = "reductions"
 DESCRIPTION = "Tier R products per condition and style (postproc/reductions/*.nc): source, size, checks"
 LEVEL = "L3"
 TIER = "R"
-VERSION = 1
+VERSION = 2                                # 2: ray tangent altitude, observation metadata, mean-state TEC, sizes
 PARAMS = ("operator.num_segments", "bands.edges_km", "reductions.quantiles")
 VALIDATION = ("isr", "ionosonde")          # station locations (references) and the dual_isr_errors check
 NEEDS_DECODE = True
@@ -89,7 +89,12 @@ def extract(ctx):
         if has_raw:
             ds, src = R.build_raw(ctx, cond, style), "raw"
         elif npz is not None:
-            ds, src = R.build_npz(npz, cond, style), "npz"
+            prof = None
+            try:
+                prof = ctx.geometry.rays.profiles
+            except Exception:                   # no accepted_ro_observations.nc: npz labels only
+                pass
+            ds, src = R.build_npz(npz, cond, style, prof), "npz"
         else:
             rows.append(dict(condition=cond, style=style, source="none", unavailable=json.dumps(["all: no ensembles, no npz"])))
             continue
@@ -105,7 +110,7 @@ def extract(ctx):
             mirrored = True
         qc_npz = {}
         if src == "raw" and npz is not None and f"{cond}|{style}" in R.npz_runs(npz):
-            qc_npz = R.compare(ds, R.build_npz(npz, cond, style))
+            qc_npz = R.compare(ds, R.build_npz(npz, cond, style, ctx.geometry.rays.profiles))
         qc_dual = R.dual_isr_qc(ds, dual, isrs, mid, cond, style) if dual is not None else None
         rows.append(dict(condition=cond, style=style, source=src, n_batches=int(ds.attrs["n_batches"]),
                          n_rays=int(ds.sizes.get("ray", 0)), references=json.dumps(list(map(str, ds["reference"].values))),

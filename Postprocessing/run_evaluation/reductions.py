@@ -14,6 +14,10 @@ One NetCDF file per (condition, style), ``postproc/reductions/<condition>_<style
 * ``tp_*`` (profile, height): prior and final mean and std of log10 Ne at each RO profile's TEC-maximum tangent
   point (``extra_lat/lon_tecmax_tangent``).
 * ``grid_*`` (height, geo): prior and final ensemble mean and std of log10 Ne on the model grid.
+* ray metadata (version 2): ``ray_tangent_km`` (saved tangent altitude; NaN for IGS) and, per observation
+  (profile or IGS arc, dimension ``obs``), ``obs_label``, ``obs_tec_type`` and ``obs_is_ro``; the mean-state
+  prediction ``Ymean_state_prior``/``Ymean_state_final`` (H applied to the decoded ensemble-mean state, the run's
+  own internal diagnostic); attributes ``n_state``, ``n_members``.
 
 Conventions follow ``Run_Scoring/extract_run_diagnostics.py`` (std with ddof 0; log std of max(Ne, 1)), so
 products from npz extracts and from raw outputs are comparable. A product built from an npz extract has only the
@@ -30,7 +34,8 @@ import pandas as pd
 import xarray as xr
 
 UNAVAILABLE_FROM_NPZ = ["ref quantiles", "ROI-centre and ionosonde references", "per-batch forecast/analysis",
-                        "Y_f/Y_a", "ray spread", "tangent-point profiles", "grid fields"]
+                        "Y_f/Y_a", "ray spread", "mean-state prediction", "tangent-point profiles", "grid fields",
+                        "n_state", "n_members"]
 
 
 # ---- interpolation to a point (as Assimilation_Cycle.output._interpolate_field_at_latlon) -----------------
@@ -97,6 +102,7 @@ def build_raw(ctx, condition: str, style: str) -> xr.Dataset:
     if (K, V) != (grid.K, grid.V) or not np.allclose(alt, grid.alt):
         raise ValueError(f"grid of {style} ({K}x{V}) differs from the hour's edp_samples.nc ({grid.K}x{grid.V})")
     prior = EnsembleState.from_parameterized_edp_samples(pes)
+    n_state, n_members = int(prior.X.shape[0]), int(prior.X.shape[1])
     op = GenericObservationOperator(parameterization=pes.Parameterization, H_grid=np.zeros((0, K * V)),
                                     param_shape=prior.param_shape, n_height=K, n_geo=V, altitude=alt)
     del pes
@@ -125,6 +131,12 @@ def build_raw(ctx, condition: str, style: str) -> xr.Dataset:
             R[f"{tag}_mean"][b, i], R[f"{tag}_std"][b, i], R[f"{tag}_logstd"][b, i] = st["mean"], st["std"], st["logstd"]
             RQ[tag][b, i] = st["q"]
 
+    def mean_state(ens, name):
+        from Ensemble_Kalman_Engine.ensemble_state import unflatten_to_param_shape
+        xm = ens.X.mean(axis=1)
+        Dm = np.asarray(op.decode(unflatten_to_param_shape(xm, prior.param_shape)), dtype=float).reshape(-1)
+        out[f"Ymean_state_{name}"] = H @ Dm
+
     def full_products(D, name):
         Dm = D.mean(axis=-1)
         flat = Dm.reshape(-1)
@@ -144,6 +156,7 @@ def build_raw(ctx, condition: str, style: str) -> xr.Dataset:
 
     D_prev = op.decode(prior.to_param_shape())                             # (K, V, members)
     full_products(D_prev, "prior")
+    mean_state(prior, "prior")
     for b, f in enumerate(files):                                          # forecast(b) = analysis(b-1)
         ens, meta = load_ensemble_netcdf(f)
         metas.append(meta)
@@ -152,6 +165,7 @@ def build_raw(ctx, condition: str, style: str) -> xr.Dataset:
         summarise(D_a, "a", b)
         if b == nb - 1:
             full_products(D_a, "final")
+            mean_state(ens, "final")
         D_prev = D_a
         del ens
     rb = ray_batches(rays, metas)
@@ -179,7 +193,10 @@ def build_raw(ctx, condition: str, style: str) -> xr.Dataset:
          "y": (("ray",), y), "ray_batch": (("ray",), rb), "ray_obs": (("ray",), rays.obs),
          "ray_is_ro": (("ray",), rays.is_ro.astype(np.int8)),
          "Y_f": (("ray",), Yf), "Y_a": (("ray",), Ya),
-         **{k: (("ray",), out[k]) for k in ("Y_prior", "Y_final", "YE_prior", "YE_final", "Ystd_prior", "Ystd_final")},
+         **{k: (("ray",), out[k]) for k in ("Y_prior", "Y_final", "YE_prior", "YE_final", "Ystd_prior", "Ystd_final",
+                                             "Ymean_state_prior", "Ymean_state_final")},
+         "ray_tangent_km": (("ray",), rays.tangent_saved),
+         **obs_vars(rays.profiles),
          **{k: (("profile", "height"), out[k]) for k in ("tp_prior_mean", "tp_prior_logstd", "tp_final_mean", "tp_final_logstd")},
          **{k: (("height", "geo"), out[k].astype(np.float32)) for k in ("grid_prior_mean", "grid_prior_logstd",
                                                                           "grid_final_mean", "grid_final_logstd")}},
@@ -188,11 +205,20 @@ def build_raw(ctx, condition: str, style: str) -> xr.Dataset:
                     ref_lon=("reference", [r["lon"] for r in refs]),
                     ref_interpolation=("reference", [o[2] for o in ref_ops]),
                     profile_label=("profile", [str(x) for x in tp.get("label", pd.Series(range(len(tp))))])),
-        attrs=dict(source="raw", n_batches=nb, e_top_km=e_top,
+        attrs=dict(source="raw", n_batches=nb, e_top_km=e_top, n_state=n_state, n_members=n_members,
                    batch_start=json.dumps([str(m.get("batch_start_time")) for m in metas]),
                    batch_end=json.dumps([str(m.get("batch_end_time")) for m in metas]),
                    unavailable="[]"))
     return ds
+
+
+def obs_vars(profiles) -> dict:
+    """Per-observation metadata (dimension ``obs``; ``ray_obs`` indexes it)."""
+    n = len(profiles)
+    get = lambda k, d: [str(x) for x in profiles[k]] if k in profiles else [d] * n  # noqa: E731
+    return {"obs_label": (("obs",), np.array(get("label", ""), dtype=object)),
+            "obs_tec_type": (("obs",), np.array(get("tec_type", "absolute"), dtype=object)),
+            "obs_is_ro": (("obs",), (profiles["source"] == "RO").to_numpy().astype(np.int8))}
 
 
 def observed_tec(ctx) -> np.ndarray:
@@ -217,8 +243,10 @@ def npz_runs(npz_path: Path) -> list[str]:
         return [str(r) for r in d["runs"]]
 
 
-def build_npz(npz_path: Path, condition: str, style: str) -> xr.Dataset:
-    """A Tier R product from an extract_run_diagnostics.py npz (prior = forecast, final analysis)."""
+def build_npz(npz_path: Path, condition: str, style: str, profiles=None) -> xr.Dataset:
+    """A Tier R product from an extract_run_diagnostics.py npz (prior = forecast, final analysis). ``profiles``
+    (geometry.Rays.profiles of the hour, when the accepted-observation file is present) supplies the
+    observation labels and TEC types; the npz has only an occultation index."""
     with np.load(npz_path, allow_pickle=True) as d:
         key = f"{condition}|{style}"
         if f"{key}|Yf" not in d.files:
@@ -235,7 +263,12 @@ def build_npz(npz_path: Path, condition: str, style: str) -> xr.Dataset:
              "y": (("ray",), np.asarray(d["y"], dtype=float)), "ray_obs": (("ray",), np.asarray(d["occ"], dtype=int)),
              "ray_batch": (("ray",), np.zeros(len(d["y"]), dtype=int)),
              "Y_prior": (("ray",), d[f"{key}|Yf"]), "Y_final": (("ray",), d[f"{key}|Ya"]),
-             "YE_prior": (("ray",), d[f"{key}|YEf"]), "YE_final": (("ray",), d[f"{key}|YEa"])},
+             "YE_prior": (("ray",), d[f"{key}|YEf"]), "YE_final": (("ray",), d[f"{key}|YEa"]),
+             "ray_tangent_km": (("ray",), np.asarray(d["tang"], dtype=float)),
+             **(obs_vars(profiles) if profiles is not None and len(profiles) == int(np.max(d["occ"])) + 1 else
+                {"obs_label": (("obs",), np.array([f"occ{i}" for i in range(int(np.max(d["occ"])) + 1)], dtype=object)),
+                 "obs_tec_type": (("obs",), np.array(["absolute"] * (int(np.max(d["occ"])) + 1), dtype=object)),
+                 "obs_is_ro": (("obs",), np.ones(int(np.max(d["occ"])) + 1, dtype=np.int8))})},
             coords=dict(height=alt, reference=st, batch=[0], ref_lat=("reference", np.asarray(d["station_lat"], float)),
                         ref_lon=("reference", np.asarray(d["station_lon"], float))),
             attrs=dict(source="npz", n_batches=int(d["n_batches"]), e_top_km=float(d["e_top_km"]),

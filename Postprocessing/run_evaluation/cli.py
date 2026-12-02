@@ -180,8 +180,22 @@ def _export_tables(tabs: dict, out: Path) -> None:
             print(f"wrote {p} ({len(df)} rows)")
 
 
+def _store_mode(a, db):
+    """--from-store: roots = the Tier R mirror, extractors = the Tier M ones (all by default)."""
+    if getattr(a, "from_store", False):
+        a.results_root = [db.root / "reductions"]
+        tier_m = [n for n, m in ALL.items() if m.TIER == "M"]
+        bad = [e for e in (a.extractors or []) if e not in tier_m]
+        if bad:
+            sys.exit(f"--from-store runs Tier M extractors only; not: {bad}")
+        a.extractors = a.extractors or tier_m
+        if not a.results_root[0].exists():
+            sys.exit("the database has no Tier R mirror yet (run `extract` with the 'reductions' extractor)")
+
+
 def cmd_plan(a):
     db = Database.open(a.store)
+    _store_mode(a, db)
     df = plan(db, a.results_root, a.extractors, a.runs, a.hours, a.force, a.retry_failed)
     if df.empty:
         print("no staged hour folders found")
@@ -194,6 +208,7 @@ def cmd_plan(a):
 
 def cmd_extract(a):
     db = Database.open(a.store)
+    _store_mode(a, db)
     counts = extract(db, a.results_root, a.extractors, a.runs, a.hours, a.force, a.retry_failed,
                      a.flush_every, a.verbose, a.break_stale_lock)
     print("[extract] done: " + "; ".join(f"{k} {v}" for k, v in counts.items()))
@@ -285,7 +300,10 @@ def main(argv=None):
 
     def selection(s, roots=True):
         if roots:
-            s.add_argument("--results-root", nargs="+", required=True, type=Path,
+            g = s.add_mutually_exclusive_group(required=True)
+            g.add_argument("--from-store", action="store_true",
+                           help="Tier M extractors only, over the database's Tier R mirror (nothing staged)")
+            g.add_argument("--results-root", nargs="+", type=Path,
                            help="staging folder(s): a run folder, or a folder holding run folders")
         s.add_argument("--extractors", nargs="*", choices=list(ALL))
         s.add_argument("--runs", nargs="*", help="only these run labels")

@@ -118,7 +118,9 @@ def extractor_modules(names=None) -> list:
     mods = [ALL[n] for n in (names or ALL)]
     for m in mods:
         check_module(m, schema)
-    return sorted(mods, key=lambda m: m.NEEDS_DECODE)          # cheap extractors first
+    tier = {"raw": 0, "R": 1, "M": 2}
+    # Tier M reads Tier R products, so raw and R run first; within a tier, cheap extractors first
+    return sorted(mods, key=lambda m: (tier[m.TIER], m.NEEDS_DECODE))
 
 
 # ---- what needs to be done -------------------------------------------------------------------
@@ -156,7 +158,7 @@ def plan(db: Database, roots, extractors=None, runs=None, hours=None, force=Fals
     for h in _staged(roots, runs, hours):
         ctx = HourContext(h, shared)
         for m in mods:
-            act = decide(done[m.NAME].get((ctx.run_label, ctx.hour)), versions[m.NAME], ctx.input_signature,
+            act = decide(done[m.NAME].get((ctx.run_label, ctx.hour)), versions[m.NAME], ctx.signature_for(m),
                          force, retry_failed)
             rows.append(dict(run_label=ctx.run_label, hour=ctx.hour, extractor=m.NAME, action=act))
     return pd.DataFrame(rows, columns=["run_label", "hour", "extractor", "action"])
@@ -204,13 +206,13 @@ def extract(db: Database, roots, extractors=None, runs=None, hours=None, force=F
                 ctx = HourContext(h, shared)
                 for m in mods:
                     act = decide(done[m.NAME].get((ctx.run_label, ctx.hour)), versions[m.NAME],
-                                 ctx.input_signature, force, retry_failed)
+                                 ctx.signature_for(m), force, retry_failed)
                     if act.startswith("skip"):
                         continue
                     t0 = time.time()
                     meta = dict(run_label=ctx.run_label, hour=ctx.hour, extractor=m.NAME,
                                 extractor_version=versions[m.NAME], params_hash=db.params_hash,
-                                input_signature=ctx.input_signature, code_commit=commit,
+                                input_signature=ctx.signature_for(m), code_commit=commit,
                                 extracted_utc=utc_now(), session_id=db.session_id, host=host)
                     extra = {}
                     try:

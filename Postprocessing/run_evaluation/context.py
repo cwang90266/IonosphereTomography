@@ -60,6 +60,14 @@ class Shared:
     def stations(self, kind: str) -> list[dict]:
         return [s for s in self.validation.get("stations", []) if s["type"] == kind]
 
+    def station_products(self) -> dict:
+        """Validation products per station code (ISR with valid gates and u_g, ionosondes, H8 calibration),
+        built once per session (profiles.station_products)."""
+        if "_products" not in self._datasets:
+            from .profiles import station_products
+            self._datasets["_products"] = station_products(self.validation, self.params)
+        return self._datasets["_products"]
+
     def station_points(self) -> list[dict]:
         """[{code, type, id, lat, lon}] of all validation stations (coordinates read once per session)."""
         if "_points" not in self._datasets:
@@ -109,8 +117,14 @@ class HourContext:
     @cached_property
     def input_signature(self) -> str:
         """Changes when the hour folder is (re)written: size and time of its summary files and the
-        number of entries in each condition folder."""
+        number of entries in each condition folder. For a folder of the database's Tier R mirror (no run
+        files), the size and time of every product in it."""
         parts = []
+        if self.is_mirror:
+            for p in sorted(self.hour_dir.glob("*.nc")):
+                st = p.stat()
+                parts.append(f"{p.name}:{st.st_size}:{int(st.st_mtime)}")
+            return hashlib.md5("|".join(parts).encode()).hexdigest()[:12]
         for name in ("hourly_summary.csv", "mode_timing.csv", *CONDITIONS):
             p = self.hour_dir / name
             if p.exists():
@@ -118,6 +132,34 @@ class HourContext:
                 parts.append(f"{name}:{st.st_size}:{int(st.st_mtime)}" if p.is_file() else
                              f"{name}:{len(list(p.iterdir()))}")
         return hashlib.md5("|".join(parts).encode()).hexdigest()[:12]
+
+    @cached_property
+    def is_mirror(self) -> bool:
+        """True for an hour folder of the database's Tier R mirror (<store>/reductions/<run>/<hour>)."""
+        return not (self.hour_dir / "hourly_summary.csv").exists() and any(self.hour_dir.glob("*.nc"))
+
+    def reduction_keys(self) -> list[tuple[str, str, Path]]:
+        """[(condition, style, path)] of the Tier R products available for this hour (staged postproc/ or
+        the database mirror)."""
+        d = self.hour_dir if self.is_mirror else self.hour_dir / "postproc" / "reductions"
+        out = []
+        for p in sorted(d.glob("*.nc")) if d.exists() else []:
+            cond = next((c for c in CONDITIONS if p.stem.startswith(c + "_")), None)
+            if cond:
+                out.append((cond, p.stem[len(cond) + 1:], p))
+        return out
+
+    def signature_for(self, mod) -> str:
+        """Input signature for an extractor: Tier M extractors depend on the Tier R products (names and contents
+        via size and modification time, read fresh because 'reductions' may have just rewritten them); the others
+        on the hour folder (input_signature)."""
+        if getattr(mod, "TIER", "raw") != "M":
+            return self.input_signature
+        parts = []
+        for cond, style, p in self.reduction_keys():
+            st = p.stat()
+            parts.append(f"{cond}_{style}:{st.st_size}:{st.st_mtime_ns}")
+        return "R:" + hashlib.md5("|".join(parts).encode()).hexdigest()[:12]
 
     def read_csv(self, name: str) -> pd.DataFrame | None:
         p = self.hour_dir / name

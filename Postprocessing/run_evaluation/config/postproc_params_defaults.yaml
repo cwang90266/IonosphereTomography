@@ -168,3 +168,38 @@ reductions.quantiles:
   unit: "%"
   description: Tier R - ensemble quantiles stored for the profiles at each reference point
   needs_staging: true
+peaks.e_min_prominence_dex:
+  default: 0.05
+  unit: dex
+  description: S9 - minimum prominence of a local maximum in the E range above the valley (up to peaks.e_valley_top_km) to count as an E layer
+  needs_staging: false
+edp.isr_max_dt_min:
+  default: 30.0
+  unit: min
+  description: S7-S9 - maximum time difference between a batch midpoint and the matched reference profile
+  needs_staging: false
+edp.iono_bottomside_only:
+  default: true
+  unit: ""
+  description: S7-S9 - use only ionosonde gates at or below the profile's hmF2
+  needs_staging: false
+edp.gate_weighting:
+  default: none
+  unit: ""
+  description: S7 - gate weighting (none = equal weights)
+  needs_staging: false
+summary.batch_reduce:
+  default: mean
+  unit: ""
+  description: "S7/S8 L3 scalars from per-batch values: mean or last"
+  needs_staging: false
+isr.reliable_rel_sigma:
+  default: 0.3
+  unit: ""
+  description: S7u - gates with 0 < sigma/Ne <= this are reliable (rmse_log_reliable)
+  needs_staging: false
+tec.rel_floor_tecu:
+  default: 1.0
+  unit: TECU
+  description: S5 - rays with measured TEC below this are excluded from the relative error
+  needs_staging: false

@@ -1,6 +1,6 @@
 # Run evaluation — operator's guide
 
-For the people running the post-processing on the server. It covers what exists so far (milestones M0–M4) and
+For the people running the post-processing on the server. It covers what exists so far (milestones M0–M5) and
 grows with each milestone; the full cycle with archiving support is completed in M7. Background and
 definitions: `Documentation/Run_Evaluation_Database_Plan.md` (Section 4.6 describes the concept of
 operations).
@@ -108,6 +108,18 @@ then used for the hours whose ensembles are no longer available, and appear on t
 style for ANCHOR; the products are small (under 1 MB per condition and style).
 
 `--runs RUN ...` and `--hours HOUR ...` restrict any of these to part of the staged data.
+
+**Order and tiers.** `extract` always runs the extractors that read run files first, then `reductions` (Tier R,
+writes `postproc/`), then the metrics computed from Tier R (Tier M: `ensemble_info`, `tec_stats`, `edp_stats`,
+`peaks`). Tier M metrics are recomputed automatically when the Tier R products change.
+
+**Without staging.** After a parameter change or a new Tier M metric, recompute from the database's copy of the
+Tier R products, with nothing staged:
+
+```
+python -m Postprocessing.run_evaluation.cli plan    --store DB --from-store
+python -m Postprocessing.run_evaluation.cli extract --store DB --from-store
+```
 
 **What one hour costs** (4,000 km run, local disk): about 1 minute for the hour-level extractors
 (`code_version`, `counts`, `ray_geometry`, `context`, `coverage`, `hour_rank`) and about 3 GB of memory at
