@@ -47,6 +47,14 @@ def render() -> str:
         if m.VALIDATION:
             lines += ["Validation data: " + ", ".join(m.VALIDATION) + ".", ""]
         lines += _table(m.COLUMNS.items())
+    from . import validation_data as V
+    lines += ["", f"## Validation-level tables (version {V.VERSION})", "",
+              "Computed from the validation files alone (`validation derive`; automatically after `validation import`",
+              "and before `extract` when stale). Shared by all runs. Parameters: "
+              + ", ".join(f"`{p}`" for p in V.PARAMS) + "."]
+    for name, (desc, key, cols) in V.TABLES.items():
+        lines += ["", f"### Table `{name}` (latest derivation per {', '.join(key)})", "", desc, ""]
+        lines += _table(cols.items())
     lines += ["", "## Parameters", "", "| Parameter | Default | Unit | Changing it needs staging? | Description |",
               "|---|---|---|---|---|"]
     for name, spec in schema.items():

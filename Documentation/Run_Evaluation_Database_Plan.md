@@ -322,6 +322,12 @@ Parameters defined so far (defaults confirmed 2026-12-01):
 | `s11.max_iter`, `s11.rtol` | 50, $10^{-6}$ | S11 | Yes (needs decoding) |
 | `s11b.huber_k` | 2 | S11b | Yes |
 | `s11b.z_max` | 3.5 | S11b flag | No (per-RO values stored) |
+| `isr.fill_interior_policy` | `drop_all` | filled gates (8.0d.1) | No |
+| `validation.iono_match_max_dt_min` | 30 min | H8 | No |
+| `validation.isr_calibration_mode` | `per_period` | H8, `isr_cal` | No |
+| `validation.period_gap_days` | 7 days | H8 calibration periods | No |
+| `h8.unstable_iqr_dex`, `h8.ref_disagree_dex`, `h8.ref_disagree_hmf2_km` | 0.1, 0.15 dex, 20 km | H8 flags | No |
+| `h8.shape_min_peak_fraction` ($\eta$) | 0 (whole bottomside) | H8 shape difference | No |
 
 **Keeping threshold changes cheap.** Threshold and summary parameters act on the per-RO-profile table
 `ro_geometry`, so changing them never needs staging. For the band-dependent H7 variant, `ro_geometry` also
@@ -655,6 +661,14 @@ reprocessing is expected.
   * **Parameters.** These are `validation.isr_calibration_mode`: `per_period` (default, the stable
     calibration assumption), `per_day` or `per_hour`, the latter two for diagnosis only; and
     `validation.iono_match_max_dt_min` (30).
+* **Ionosonde file types.** Two are supported: peak-parameter files (`nmF2`, `hmF2`; e.g.
+  `MILIONO_Aug2530_2025.nc`) and bottomside-profile files (`altitude`, `Ne` on a 1 km grid up to hmF2;
+  e.g. `MILIonosonde_Ne_Aug2530_2025.nc`, `TROIonosonde_Ne_*.nc`), for which NmF2 and hmF2 are the
+  profile maximum. Shape comparisons (S7, S8, S12, H8 shape) need the profile files, so these are the ones
+  to list in `validation.yaml`.
+* **Validation-level tables** (M2): `validation_isr`, `validation_h8`, `validation_h8_period`, computed from
+  the validation files alone by `validation derive`, automatically after `validation import` and before an
+  `extract` when the files or parameters changed.
 * **Independence:** a validation data set used inside a run (for example `PCA_1D_10ex_ISR` uses ISR data to
   build its basis) is flagged per style. The evaluation layer can then separate "validated against
   independent data" from "validated against data the style has seen".
@@ -1534,10 +1548,25 @@ in that file.
 **Filled gates.** The Millstone Hill product fills missing gates by copying the nearest valid gate (attribute
 `profile_completeness_policy`; 1,346 filled cells). The file has no flag for them. Copied gates are
 identified as runs of identical $(\mathrm{Ne}_g, \sigma_g, \text{deviation}_g)$ at adjacent gates within one
-profile, keeping the one gate nearest the run's valid source. They are excluded from $G^*$ (8.0c.6). The
-number excluded is recorded. If the data provider can supply an explicit fill flag, it replaces the
-heuristic. The Tromsø and Svalbard products remove profiles with two or more invalid gates, so this rarely
-applies to them.
+profile. A run of length $L$ holds $L-1$ copies and one source gate:
+
+* a run touching the **bottom** gate: the source is its top end (copies fill downwards);
+* a run touching the **top** gate: the source is its bottom end;
+* an **interior** run, between two different gates: the file does not tell which end is the source.
+  Parameter `isr.fill_interior_policy`: `drop_all` (default) excludes every gate of the run; `keep_lower`
+  or `keep_upper` keep one end.
+
+Copies (and, under `drop_all`, the ambiguous gate of each interior run) are excluded from $G^*$ (8.0c.6).
+The counts are recorded. If the data provider can supply an explicit fill flag, it replaces the heuristic.
+
+*Checked in M2 (2026-12-01).* Millstone Hill: 1,346 copies detected, equal to the file's own count, in 1,083
+runs; 894 runs are interior, so `drop_all` excludes 894 further real gates (0.9 % of the file). Tromsø
+(`TROISR2025_nonan.nc`): 5,247 single-gate fills, one per profile as the product policy states (4,903 at the
+lowest gate, 82 km, below the model grid; 343 at the top gate; 1 interior).
+
+The relative-σ table above is computed over all gates with finite values, filled and $\sigma = 0$ gates
+included. The database stores it in that form (`*_file`, reproducing the table exactly) and over the valid
+gates with known σ (`*_valid`; for example the 92–150 km median is 0.33 instead of 0.27).
 
 #### 8.0d.2 S7u: uncertainty-aware EDP comparison (extension of S7)
 
@@ -1769,6 +1798,10 @@ Work in $\log_{10}$ Ne on the model heights, for $t \in \{f, a\}$ and reference 
   bottomside):
   $D(h_k) = \log_{10}\mathrm{Ne}^{\mathrm{isr}^*}(h_k) - \log_{10}\mathrm{Ne}^{\mathrm{iono}}(h_k)$, where
   $\mathrm{isr}^*$ is `isr_cal` at sites with suspect calibration and `isr` otherwise.
+  *M2 finding (8.0d.9):* over the whole bottomside the two references differ by 0.3–1 dex below about
+  230 km at Millstone Hill, so $\Delta_{\mathrm{ref}}$ there is large and many model errors will read as
+  "unresolvable" against it. That is the intended reading at a site whose ISR is not well calibrated. The
+  band values of S12 show where the references agree.
 
 All root-mean-squares below are over the stated mask: $\mathrm{rms}_M(u) = \lVert u\rVert_M / \sqrt{\lvert M\rvert}$.
 
@@ -1846,10 +1879,28 @@ independent of the runs and is computed once per hour, shared by all runs.
   * **Unstable calibration:** if the interquartile range of $\log_{10} c_h$ exceeds 0.1 dex, the period is
     flagged `calibration_unstable`. Results that depend on `isr_cal` are then reported with that warning.
 * **Peak height difference:** $\Delta\mathrm{hmF2}_h = \mathrm{hmF2}^{\mathrm{ISR}}_h - \mathrm{hmF2}^{\mathrm{iono}}_h$ (km).
-* **Bottomside shape difference after calibration:** $\Delta_{\mathrm{ref},h} = \mathrm{rms}_{M_\cap}(D)$,
-  as in S12, using `isr_cal`.
+* **Bottomside shape difference after calibration:** $\Delta_{\mathrm{ref},h} = \mathrm{rms}_{M^{\eta}_\cap}(D)$,
+  with $D$ as in S12, using `isr_cal`, on the valid ISR gates (no interpolation of the ISR) of the common
+  bottomside
+  $M^{\eta}_\cap = \{ g \in G^* : z^{\mathrm{iono}}_{\min} \le z_g \le \mathrm{hmF2}^{\mathrm{iono}},\ \mathrm{Ne}^{\mathrm{iono}}(z_g) \ge \eta\, \mathrm{NmF2}^{\mathrm{iono}} \}$,
+  $\eta$ = `h8.shape_min_peak_fraction`, **default 0 (the whole common bottomside, as agreed)**. The
+  ionosonde profile is interpolated log-linearly to the ISR gates, never extrapolated. At least 3 gates are
+  required.
+  * *M2 finding (Millstone Hill, 61 matched hours, 25–30 Aug 2025).* The calibrated ISR and the ionosonde
+    agree to 0.03–0.13 dex rms from 250 km to hmF2, but differ by 0.5–0.7 dex at 130–230 km and 1.5 dex
+    below 110 km. Over the whole bottomside the median rms is 0.34 dex (1.1 dex at night) and **every hour
+    exceeds 0.15 dex**, consistent with the ISR's calibration problem: one factor $c$ corrects the peak but
+    not the shape. A restriction to the upper bottomside ($\eta = 0.3$: median 0.05 dex, 3 % of hours
+    flagged) was evaluated and not adopted (2026-12-01); it remains available as a parameter for diagnosis.
 * **Disagreement flag:** `ref_disagree` = $\Delta_{\mathrm{ref},h} > 0.15$ dex or
-  $\lvert\Delta\mathrm{hmF2}_h\rvert > 20$ km. These thresholds are agreed for now. The flag marks hours
+  $\lvert\Delta\mathrm{hmF2}_h\rvert > 20$ km. These thresholds are agreed for now.
+  * *M2 finding.* At Millstone Hill the ISR hmF2 is systematically higher than the ionosonde's (median
+    +16.8 km; +20.8 km at night), so the hmF2 criterion alone flags 34 % of hours. At Tromsø the median is
+    +27 km in May and 0 km in October.
+* **Calibration periods.** A period is one ionosonde file (one campaign), split where matched ISR profiles
+  are more than `validation.period_gap_days` (7) apart. *M2 results:* Millstone Hill $c = 1.31$
+  ($\log_{10} c = +0.12$), IQR 0.035 dex, no trend (61 hours); Tromsø $c = 1.01$ (May) and 1.04 (October),
+  IQR 0.04 and 0.06 dex. The stable-calibration assumption holds at both sites for these campaigns. The flag marks hours
   whose reference is in doubt; it is used for the reference-side label V in Q7.
 * **Inputs.** The paths of the ISR and ionosonde files are part of the post-processing configuration
   (`validation.yaml`, Section 6) and are set before the post-processing is run. H8 is recomputed whenever a
@@ -2425,7 +2476,7 @@ Each milestone lists what is built, how it is tested, and the acceptance check o
 |---|---|---|
 | **M0 Foundations** | Parquet store with lock and compaction; configuration stored in the database (parameters, logs, `params` commands); CLI skeleton with `init`, `plan`, `extract`, `report`, `table`; the existing `status` and `peaks` moved over; import of the existing CSV results | Unit tests: append, latest-row-wins, interruption and resume, lock, parameter change making rows stale. Acceptance: re-extracting 2 staged hours reproduces the current `status`/`peaks` values exactly; a second run does nothing; a parameter change re-extracts exactly the dependent rows. |
 | **M1 Runs and registry** | `inventory`; registry import, `validate` against run metadata, `registry check` sheet for coworkers; effective configuration per (run, condition) | Acceptance: inventory of the Drive runs; check sheet listing the 10 TECU and 3,000/4,000 km spline runs as unregistered, and the known TODO values; boost settings null for `no_boost`. **The sheet goes to the coworkers at this point**, so registry completion runs in parallel with M2–M6. |
-| **M2 Validation data** | `validation.yaml` import and hashing; ISR and ionosonde loaders; filled-gate detection; uncertainty $u_g$; calibration factor and H8 | Unit tests on synthetic profiles with known fills. Acceptance on the Millstone Hill file: about 1,346 filled cells detected; relative-σ table of 8.0d.1 reproduced; $c_h$ series and its spread reported, so the "stable calibration" assumption is checked on real data at this stage. |
+| **M2 Validation data** | `validation.yaml` import and hashing; ISR and ionosonde loaders; filled-gate detection; uncertainty $u_g$; calibration factor and H8 | Unit tests on synthetic profiles with known fills. Acceptance on the Millstone Hill file: about 1,346 filled cells detected; relative-σ table of 8.0d.1 reproduced; $c_h$ series and its spread reported, so the "stable calibration" assumption is checked on real data at this stage. **Done 2026-12-01:** 1,346 detected (equal to the file's count); table reproduced exactly; MIL $c = 1.31$, IQR 0.035 dex; Tromsø checked too (8.0d.9). |
 | **M3 Hour-level characteristics** | H1 code version (file times, `server` branch history, fingerprints); H2–H3; H4–H4c coverage; H5–H7 ray geometry; H9–H9b effective rank and DFS (spectra stored); context of Section 7 | Unit tests: coverage on a small synthetic mesh with known rays, including centre on a vertex, on an edge and inside a triangle; band recombination; H9 on synthetic operators with known singular values, $\sigma$ scaling, and the bounds of 8.0b.14. Acceptance on 4,000 km, 27 Aug 14 UT: 65 profiles / 10,699 rays; tangent altitudes within $3\times10^{-5}$ km of the saved ones; 47 rays below 0.65; the code commits quoted in Section 5.1 (`4bde5b5`, `d67eb86`) reproduced; `edp_samples.nc` confirmed unboosted; leading singular values agree with `svds`; H9/H9a reported for the 2,000, 3,000 and 4,000 km runs at that hour. |
 | **M4 Intermediate products and archiving support** | Tier R from raw outputs and from npz; `<hour>/postproc/` with manifest; database mirror; `verify-postproc`; "to archive" list; `verify-archive`, `mark-archived` | Acceptance: where both exist (one batch per hour), raw and npz products agree, and match the run's `dual_isr_errors.csv` to rounding (the npz QC already showed ~1e-12); manifest checksums verified after a copy; a modified file is detected. |
 | **M5 Core style-level characteristics** | S1; S6 from saved values or the plot reader; S2–S5; S7, S7u, S8; S9 peaks version 2 | Unit tests: peak rules on synthetic profiles (clear E layer, no layer giving `max_in_range`, edge maximum giving missing F2); relative TEC floor; shape normalisation. Acceptance: S9 forecast/analysis F2 values equal `tabulate_nmf2_hmf2.py` where the definitions agree; S7 analysis errors reproduce `pooled_rmse.csv`; the plot reader agrees with saved convergence once Phase 7 runs exist. |

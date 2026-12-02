@@ -29,3 +29,55 @@ peaks.e_valley_ratio:
   unit: ""
   description: peaks version 1 E-layer criterion (peak >= ratio x valley minimum); replaced by a prominence in version 2
   needs_staging: true
+
+# ---- validation data (milestone M2; plan Section 6, 8.0d.1, 8.0d.9) ----
+bands.edges_km:
+  default: [150.0, 450.0]
+  unit: km
+  description: altitude band edges (bands E below the first, F between, topside above the last); used for the band medians of the ISR uncertainty and, from M3 on, H4a-c
+  needs_staging: true
+isr.rel_sigma_floor:
+  default: 0.05
+  unit: ""
+  description: floor rho_min of the ISR relative standard deviation in the log-space uncertainty u_g
+  needs_staging: false
+isr.fill_interior_policy:
+  default: drop_all
+  unit: ""
+  description: "filled-gate runs between two valid gates, whose source end cannot be identified: drop_all (exclude every gate of the run), keep_lower or keep_upper"
+  needs_staging: false
+validation.iono_match_max_dt_min:
+  default: 30.0
+  unit: min
+  description: maximum time difference between an ISR profile and the matched ionosonde record
+  needs_staging: false
+validation.isr_calibration_mode:
+  default: per_period
+  unit: ""
+  description: "how the ISR calibration factor is formed from the per-profile c_h: per_period (stable calibration, default), per_day or per_hour (diagnosis only)"
+  needs_staging: false
+validation.period_gap_days:
+  default: 7.0
+  unit: day
+  description: a calibration period is one ionosonde file, split where matched profiles are more than this far apart
+  needs_staging: false
+h8.unstable_iqr_dex:
+  default: 0.1
+  unit: dex
+  description: a period is flagged calibration_unstable when the interquartile range of log10 c_h exceeds this
+  needs_staging: false
+h8.ref_disagree_dex:
+  default: 0.15
+  unit: dex
+  description: ref_disagree when the bottomside rms log difference of calibrated ISR and ionosonde exceeds this
+  needs_staging: false
+h8.ref_disagree_hmf2_km:
+  default: 20.0
+  unit: km
+  description: ref_disagree when |hmF2 ISR - hmF2 ionosonde| exceeds this
+  needs_staging: false
+h8.shape_min_peak_fraction:
+  default: 0.0
+  unit: ""
+  description: the ISR-ionosonde shape difference uses the bottomside gates where the ionosonde density is at least this fraction of its NmF2; 0 = the whole common bottomside (the agreed definition); e.g. 0.3 restricts it to the upper bottomside (diagnosis only)
+  needs_staging: false

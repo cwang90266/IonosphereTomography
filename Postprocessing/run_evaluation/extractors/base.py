@@ -45,9 +45,17 @@ def check_module(mod, schema: dict) -> None:
         raise TypeError(f"extractor {mod.NAME}: unknown validation types {bad}")
 
 
+def _vid(s: dict) -> str:
+    """Validation id for version keys: id@hash8, plus the calibration attributes when they are not the
+    defaults (a change of isr_calibration / nmf2_reference changes the calibrated ISR reference)."""
+    v = f"{s['id']}@{s['content_hash'][:8]}"
+    if s.get("isr_calibration", "ok") != "ok" or s.get("nmf2_reference"):
+        v += f":{s.get('isr_calibration', 'ok')}:{s.get('nmf2_reference') or ''}"
+    return v
+
+
 def version_key(mod, params: dict, validation: dict) -> str:
     """VERSION | hash of its parameter values | hash of the validation files of the types it uses."""
-    vids = sorted(f"{s['id']}@{s['content_hash'][:8]}" for s in validation.get("stations", [])
-                  if s["type"] in mod.VALIDATION)
+    vids = sorted(_vid(s) for s in validation.get("stations", []) if s["type"] in mod.VALIDATION)
     vhash = canonical_hash(vids) if mod.VALIDATION else "-"
     return f"{mod.VERSION}|p{subset_hash(params, mod.PARAMS)}|v{vhash}"

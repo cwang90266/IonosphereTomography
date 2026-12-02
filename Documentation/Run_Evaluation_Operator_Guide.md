@@ -1,6 +1,6 @@
 # Run evaluation — operator's guide
 
-For the people running the post-processing on the server. It covers what exists so far (milestones M0–M1) and
+For the people running the post-processing on the server. It covers what exists so far (milestones M0–M2) and
 grows with each milestone; the full cycle with archiving support is completed in M7. Background and
 definitions: `Documentation/Run_Evaluation_Database_Plan.md` (Section 4.6 describes the concept of
 operations).
@@ -36,11 +36,32 @@ python -m Postprocessing.run_evaluation.cli registry import run_registry_MIL_Aug
 
 ```
 stations:
-  - {id: MIL_ISR,  type: isr,       code: MIL, path: /path/on/server/MILISR2025_nonan.nc}
-  - {id: MIL_IONO, type: ionosonde, code: MIL, path: /path/on/server/MILIONO_Aug2530_2025.nc}
+  - {id: MIL_ISR,  type: isr,       code: MIL, path: /path/on/server/MILISR2025_nonan.nc, isr_calibration: suspect}
+  - {id: MIL_IONO, type: ionosonde, code: MIL, path: /path/on/server/MILIonosonde_Ne_Aug2530_2025.nc}
+  - {id: TRO_ISR,  type: isr,       code: TRO, path: /path/on/server/TROISR2025_nonan.nc}
+  - {id: TRO_IONO_MAY, type: ionosonde, code: TRO, path: /path/on/server/TROIonosonde_Ne_May1821_2025.nc}
+  - {id: TRO_IONO_OCT, type: ionosonde, code: TRO, path: /path/on/server/TROIonosonde_Ne_Oct1417_2025.nc}
 ```
 
-Every import needs a `--reason`; it is recorded in the database's change log.
+* `code` pairs an ISR with the ionosondes of the same site. Several ionosonde files (campaigns) per site are
+  fine; each is its own calibration period.
+* For ionosondes, list the **profile** files (`*Ionosonde_Ne_*.nc`), not the peak-only files
+  (`MILIONO_*.nc`): the shape comparisons need the profiles.
+* `isr_calibration: suspect` (default `ok`) makes the comparisons use the ionosonde-calibrated ISR profile.
+  `nmf2_reference` (`isr` or `ionosonde`) defaults to `ionosonde` for a suspect ISR.
+
+Every import needs a `--reason`; it is recorded in the database's change log. After the import the
+validation products are computed (a few seconds per site) and a summary is printed, e.g.
+
+```
+[validation] MIL_ISR: 768 profiles, 1346 filled cells detected (file: 1346), 894 interior runs, ...
+[validation] H8 MIL MIL_IONO#0: 61 matched profiles, c = 1.314 (log10 +0.119), IQR 0.035 dex
+```
+
+Check that the filled-cell count matches the file's own count where the file gives one, and look for
+`UNSTABLE` (the ISR calibration factor varies by more than 0.1 dex within a campaign). To look at the
+products: `validation export validation_products.xlsx --store DB`. They are recomputed automatically when a
+validation file or one of their parameters changes; `validation derive --force` recomputes them by hand.
 
 ## 3. Inventory and registry check (whenever runs are added or the registry is updated)
 
@@ -96,6 +117,7 @@ Rows computed with an older definition or parameter set are left out of the expo
 | Message | Meaning and action |
 |---|---|
 | `database is locked by {...}` | Another command is writing. Wait for it. If the message says the lock looks stale (the process no longer exists, e.g. after a crash), rerun with `--break-stale-lock`. |
+| `UNSTABLE` in the validation summary | The ISR/ionosonde NmF2 ratio scatters by more than 0.1 dex within a campaign; comparisons against the calibrated ISR carry a warning. Report it to the analyst. |
 | `validation data do not match the database's validation list` | A validation file was changed or moved since it was imported. Re-import `validation.yaml` with a reason. |
 | `status=error` rows in `report` | The error text is in the `error` column (`table` or the Parquet files). Fix the cause, then `extract --retry-failed`. |
 | `status=unavailable` | A required input does not exist for that hour (e.g. no saved ensembles). Not retried; it is a coverage limit of that run. |

@@ -25,6 +25,15 @@ from pathlib import Path
 import yaml
 
 TYPES = ("isr", "ionosonde")
+CALIBRATION = ("ok", "suspect")
+NMF2_REFERENCE = ("isr", "ionosonde")
+
+
+def calibration_of(entry: dict) -> tuple[str, str]:
+    """(isr_calibration, nmf2_reference) of an ISR entry; nmf2_reference defaults to 'ionosonde' when the
+    calibration is suspect, else 'isr' (plan Section 6)."""
+    cal = entry.get("isr_calibration", "ok")
+    return cal, entry.get("nmf2_reference") or ("ionosonde" if cal == "suspect" else "isr")
 
 
 def file_hash(path: str | Path, chunk: int = 1 << 20) -> str:
@@ -54,6 +63,12 @@ def load_validation_file(path: str | Path) -> dict:
         if s["id"] in ids:
             raise ValueError(f"{path}: duplicate station id {s['id']!r}")
         ids.add(s["id"])
+        cal = s.get("isr_calibration", "ok")
+        if cal not in CALIBRATION:
+            raise ValueError(f"{path}: station {s['id']}: isr_calibration must be one of {CALIBRATION}")
+        ref = s.get("nmf2_reference")
+        if ref is not None and ref not in NMF2_REFERENCE:
+            raise ValueError(f"{path}: station {s['id']}: nmf2_reference must be one of {NMF2_REFERENCE}")
         if not Path(s["path"]).is_file():
             raise FileNotFoundError(f"{path}: station {s['id']}: file not found: {s['path']}")
     return doc

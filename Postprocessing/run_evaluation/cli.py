@@ -8,7 +8,7 @@ Commands (see Documentation/Run_Evaluation_Operator_Guide.md):
   params      show | set NAME=VALUE ... | import FILE | export FILE | diff HASH1 HASH2 | history
   inventory   scan run folders (hours, conditions, styles, configuration recorded in their files)
   registry    import FILE(.yaml|.xlsx)... | show | export FILE.yaml | check [WORKBOOK.xlsx]
-  validation  import FILE | show | check
+  validation  import FILE | show | check | derive [--force] | export FILE(.xlsx|.csv prefix)
   plan        list what an extract would compute or skip for the staged runs (writes nothing)
   extract     process the staged runs and add the results to the database
   report      coverage per run and extractor
@@ -33,7 +33,8 @@ from .config import params as P  # noqa: E402
 from .config.registry import load_registry_files  # noqa: E402
 from .config.validation import check_files, load_validation_file, with_hashes  # noqa: E402
 from .config.registry import dump_yaml  # noqa: E402
-from .engine import Database, compact, extract, inventory, plan, registry_check, report, table  # noqa: E402
+from .engine import (Database, compact, derive_validation, extract, inventory, plan, registry_check,  # noqa: E402
+                     report, table, validation_tables)
 from .extractors import ALL  # noqa: E402
 
 
@@ -141,12 +142,37 @@ def cmd_validation(a):
         probs = check_files(db.validation)
         print("all validation files match" if not probs else "\n".join(probs))
         return
+    if a.action == "derive":
+        print(derive_validation(db, force=a.force, break_stale_lock=a.break_stale_lock))
+        return
+    if a.action == "export":
+        if not a.files:
+            sys.exit("validation export needs an output file")
+        _export_tables(validation_tables(db), Path(a.files[0]))
+        return
     if not a.reason:
         sys.exit("validation import needs --reason")
     doc = with_hashes(load_validation_file(a.files[0]))
     with db.lock("validation import", a.break_stale_lock):
         h, changed = db.config.put("validation", doc, a.reason, db.session_id)
     print(f"validation list {h}: {len(doc['stations'])} stations" + ("" if changed else " (unchanged)"))
+    print("validation products:", derive_validation(db, break_stale_lock=a.break_stale_lock))
+
+
+def _export_tables(tabs: dict, out: Path) -> None:
+    """Write several tables: one workbook with a sheet each (.xlsx), or <stem>_<table>.csv files."""
+    drop = ["extractor", "params_hash", "input_signature", "session_id", "host", "status", "error"]
+    tabs = {k: v.drop(columns=[c for c in drop if c in v.columns]) for k, v in tabs.items()}
+    if out.suffix.lower() == ".xlsx":
+        with pd.ExcelWriter(out) as xw:
+            for name, df in tabs.items():
+                df.to_excel(xw, sheet_name=name[:31], index=False)
+        print(f"wrote {out} ({', '.join(f'{k}: {len(v)}' for k, v in tabs.items())})")
+    else:
+        for name, df in tabs.items():
+            p = out.with_name(f"{out.stem}_{name}.csv")
+            df.to_csv(p, index=False)
+            print(f"wrote {p} ({len(df)} rows)")
 
 
 def cmd_plan(a):
@@ -244,9 +270,10 @@ def main(argv=None):
     s.add_argument("--reason")
     s.add_argument("--break-stale-lock", action="store_true")
     s = add("validation", cmd_validation)
-    s.add_argument("action", choices=["import", "show", "check"])
+    s.add_argument("action", choices=["import", "show", "check", "derive", "export"])
     s.add_argument("files", nargs="*")
     s.add_argument("--reason")
+    s.add_argument("--force", action="store_true", help="derive: recompute even if up to date")
     s.add_argument("--break-stale-lock", action="store_true")
     s = add("plan", cmd_plan)
     selection(s)

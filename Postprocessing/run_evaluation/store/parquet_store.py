@@ -59,14 +59,17 @@ class ParquetStore:
     def tables(self) -> list[str]:
         return sorted(p.name for p in self.tables_dir.iterdir() if p.is_dir()) if self.tables_dir.exists() else []
 
-    def read(self, table: str, latest: bool = True) -> pd.DataFrame:
+    def read(self, table: str, latest: bool = True, key: list[str] | None = None) -> pd.DataFrame:
+        """All rows of a table; with ``latest`` only the latest extraction of each ``key`` (default KEY;
+        validation-level tables use their own key, e.g. ``["station_code"]``)."""
+        key = key or KEY
         d = self.tables_dir / table
         parts = sorted(d.glob("part-*.parquet")) if d.exists() else []
         if not parts:
-            return pd.DataFrame(columns=KEY + META)
+            return pd.DataFrame(columns=key + META)
         df = pd.concat([pd.read_parquet(p) for p in parts], ignore_index=True)
         if latest and len(df):
-            last = df.groupby(KEY)["extracted_utc"].transform("max")
+            last = df.groupby(key)["extracted_utc"].transform("max")
             df = df[df["extracted_utc"] == last].reset_index(drop=True)
         return df
 

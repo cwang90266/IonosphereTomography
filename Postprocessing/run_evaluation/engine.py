@@ -185,6 +185,9 @@ def extract(db: Database, roots, extractors=None, runs=None, hours=None, force=F
                 rows.clear()
 
     with db.lock("extract", break_stale_lock):
+        act = derive_validation(db, log=log, _locked=True)        # validation products first, if stale
+        if act == "derived":
+            log("[extract] validation products updated")
         done = {m.NAME: db.tables.done(m.NAME) for m in mods}
         todo = _staged(roots, runs, hours)
         unregistered = sorted({h.parent.name for h in todo} - set(registry)) if registry else []
@@ -315,6 +318,53 @@ def registry_check(db: Database, out: Path | None = None) -> pd.DataFrame:
     if out is not None:
         write_sheet(out, db.registry, inv, issues, stations)
     return issues
+
+
+# ---- validation data products (milestone M2) -------------------------------------------------
+VALIDATION_TABLES = {"validation_isr": ["isr_id"], "validation_h8": ["station_code"],
+                     "validation_h8_period": ["station_code"]}
+
+
+def validation_version(db: Database) -> str:
+    from . import validation_data as V
+    return version_key(V, db.params, db.validation)
+
+
+def derive_validation(db: Database, force: bool = False, break_stale_lock=False, log=print, _locked=False) -> str:
+    """Compute the validation-level tables (filled gates, ISR uncertainty summary, H8) when the validation
+    list or the parameters they use changed since the last derivation (or with ``force``). Returns the
+    action taken: 'derived', 'up to date' or 'no validation data'."""
+    from contextlib import nullcontext
+    from . import validation_data as V
+    if not db.validation.get("stations"):
+        return "no validation data"
+    key = validation_version(db)
+    prev = db.tables.read("validation_isr", key=["isr_id"])
+    if not force and len(prev) and set(prev["extractor_version"]) == {key}:
+        return "up to date"
+    problems = check_files(db.validation)
+    if problems:
+        raise RuntimeError("validation data do not match the database's validation list:\n  " + "\n  ".join(problems))
+    tabs = V.derive(db.validation, db.params, log=log)
+    meta = dict(extractor=V.NAME, extractor_version=key, params_hash=db.params_hash, input_signature="",
+                validation_ids=",".join(sorted(f"{s['id']}@{s['content_hash'][:8]}" for s in db.validation["stations"])),
+                code_commit=code_commit(), extracted_utc=utc_now(), session_id=db.session_id,
+                host=socket.gethostname(), status="ok", error="")
+    with (nullcontext() if _locked else db.lock("validation derive", break_stale_lock)):
+        for name, df in tabs.items():
+            if len(df):
+                db.tables.append(name, df.assign(**meta), db.session_id)
+    return "derived"
+
+
+def validation_tables(db: Database) -> dict[str, pd.DataFrame]:
+    """The validation-level tables of the current validation list and parameters (latest derivation)."""
+    key = validation_version(db)
+    out = {}
+    for name, k in VALIDATION_TABLES.items():
+        df = db.tables.read(name, key=k)
+        out[name] = df[df["extractor_version"] == key].reset_index(drop=True) if len(df) else df
+    return out
 
 
 def compact(db: Database, break_stale_lock=False) -> dict:
