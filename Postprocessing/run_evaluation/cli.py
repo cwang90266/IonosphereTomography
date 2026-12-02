@@ -14,6 +14,10 @@ Commands (see Documentation/Run_Evaluation_Operator_Guide.md):
   report      coverage per run and extractor
   table       export the joined results (CSV or .xlsx) with run configuration
   compact     merge part files (keeps all rows)
+  verify-postproc  check every staged hour's postproc/ against its manifest
+  verify-archive   compare archived postproc/ copies with the manifests; mark matching runs archived
+  mark-archived    mark runs archived by hand (removes them from the 'to archive' list)
+  import-npz       phase 0: copy existing npz extracts into <run>/<hour>/postproc/npz/
   datadict    write the data dictionary (Markdown) from the extractor declarations
 """
 from __future__ import annotations
@@ -33,8 +37,9 @@ from .config import params as P  # noqa: E402
 from .config.registry import load_registry_files  # noqa: E402
 from .config.validation import check_files, load_validation_file, with_hashes  # noqa: E402
 from .config.registry import dump_yaml  # noqa: E402
-from .engine import (Database, compact, derive_validation, extract, inventory, plan, registry_check,  # noqa: E402
-                     report, table, validation_tables)
+from .engine import (Database, compact, derive_validation, extract, import_npz, inventory, mark_archived,  # noqa: E402
+                     plan, registry_check, report, table, to_archive, validation_tables, verify_archive,
+                     verify_postproc)
 from .extractors import ALL  # noqa: E402
 
 
@@ -200,6 +205,45 @@ def cmd_report(a):
     print(_pd_show(df))
     if a.out:
         df.to_csv(a.out, index=False)
+    ta = to_archive(db)
+    if len(ta):
+        print(f"\nTo archive ({len(ta)} runs whose postproc/ has results that exist nowhere else; copy them back "
+              f"to network storage, then `verify-archive` or `mark-archived`):")
+        print(_pd_show(ta))
+    else:
+        print("\nTo archive: nothing")
+
+
+def cmd_verify_postproc(a):
+    df = verify_postproc(a.results_root, a.runs, a.hours)
+    bad = df[~df["ok"]] if len(df) else df
+    print(f"[verify-postproc] {len(df)} hours with postproc/, {len(bad)} with problems")
+    if len(bad):
+        print(_pd_show(bad))
+        sys.exit(1)
+
+
+def cmd_verify_archive(a):
+    db = Database.open(a.store)
+    df = verify_archive(db, a.archive, a.results_root, a.break_stale_lock)
+    bad = df[~df["ok"]] if len(df) else df
+    print(f"[verify-archive] {len(df) - len(bad)} hours verified and marked archived, {len(bad)} with problems")
+    if len(bad):
+        print(_pd_show(bad))
+        sys.exit(1)
+
+
+def cmd_mark_archived(a):
+    if not a.reason:
+        sys.exit("mark-archived needs --reason (e.g. 'copied to network by <name>')")
+    db = Database.open(a.store)
+    n = mark_archived(db, a.runs, a.reason, a.break_stale_lock)
+    print(f"[mark-archived] {n} hours marked archived")
+
+
+def cmd_import_npz(a):
+    db = Database.open(a.store)
+    import_npz(db, a.npz_dir, a.run_folder, a.overwrite, a.break_stale_lock)
 
 
 def cmd_table(a):
@@ -289,6 +333,23 @@ def main(argv=None):
     s = add("table", cmd_table)
     s.add_argument("--extractors", nargs="*", choices=list(ALL))
     s.add_argument("--out", required=True)
+    s = add("verify-postproc", cmd_verify_postproc, store=False)
+    s.add_argument("--results-root", nargs="+", required=True, type=Path)
+    s.add_argument("--runs", nargs="*")
+    s.add_argument("--hours", nargs="*")
+    s = add("verify-archive", cmd_verify_archive)
+    s.add_argument("--archive", required=True, type=Path, help="folder holding the archived run folders (not stored)")
+    s.add_argument("--results-root", nargs="+", required=True, type=Path)
+    s.add_argument("--break-stale-lock", action="store_true")
+    s = add("mark-archived", cmd_mark_archived)
+    s.add_argument("runs", nargs="+")
+    s.add_argument("--reason")
+    s.add_argument("--break-stale-lock", action="store_true")
+    s = add("import-npz", cmd_import_npz)
+    s.add_argument("--npz-dir", required=True, type=Path, help="folder of <hour>.npz extracts of ONE run")
+    s.add_argument("--run-folder", required=True, type=Path, help="the run folder the extracts belong to")
+    s.add_argument("--overwrite", action="store_true")
+    s.add_argument("--break-stale-lock", action="store_true")
     s = add("compact", cmd_compact)
     s.add_argument("--break-stale-lock", action="store_true")
     s = add("datadict", cmd_datadict, store=False)

@@ -51,6 +51,10 @@ class Shared:
     registry: dict = field(default_factory=dict)
     validation: dict = field(default_factory=dict)       # stored validation list (with content hashes)
     center_tolerance_deg: float = 0.5
+    store_root: Path | None = None                       # database folder (Tier R mirror); None in tests
+    code_commit: str = ""
+    params_hash: str = ""
+    versions: dict = field(default_factory=dict)         # {extractor: version key} of the session
     _datasets: dict = field(default_factory=dict)
 
     def stations(self, kind: str) -> list[dict]:

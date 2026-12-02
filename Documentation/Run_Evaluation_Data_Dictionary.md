@@ -275,6 +275,40 @@ H9 spectra: singular values of H_J S (TECU), per region
 | `obs_set` |  |  |
 | `singular_values_tecu` | TECU | descending list of hat s_i >= the floor |
 
+## Table `reductions` (level L3, version 1)
+
+Tier R products per condition and style (postproc/reductions/*.nc): source, size, checks
+
+Parameters: `operator.num_segments` (default 1000), `bands.edges_km` (default [150.0, 450.0] km), `reductions.quantiles` (default [5.0, 50.0, 95.0] %).
+
+Validation data: isr, ionosonde.
+
+| Column | Unit | Description |
+|---|---|---|
+| `condition` |  | boosted or no_boost |
+| `style` |  | parameterization style |
+| `source` |  | raw (decoded ensembles) \| npz (extract_run_diagnostics.py extract) |
+| `n_batches` |  | assimilation batches of the hour |
+| `n_rays` |  | rays in the product |
+| `references` |  | JSON list of the reference points (centre, stations) |
+| `file` |  | postproc/ path of the product |
+| `sha256` |  | checksum of the product file |
+| `bytes` |  | size of the product file |
+| `mirrored` |  | true if copied to the database's reductions/ mirror |
+| `qc_dual_isr_max_rel` |  | max relative difference of the final-analysis ISR error vs dual_isr_errors.csv |
+| `qc_npz` |  | JSON {variable: max relative difference} raw vs npz product, where both exist |
+| `unavailable` |  | JSON list of the products the source could not provide |
+
+### Detail table `postproc_files` (written by `reductions`)
+
+Files written to postproc/ (for the 'to archive' list)
+
+| Column | Unit | Description |
+|---|---|---|
+| `path` |  | path below postproc/ |
+| `sha256` |  |  |
+| `bytes` |  |  |
+
 ## Table `peaks` (level L3, version 1)
 
 NmF2, hmF2, NmE, hmE of forecast, analysis, ISR and ionosonde per condition, style and batch
@@ -436,3 +470,4 @@ H8 per station and calibration period
 | `context.sza_day_max_deg` | 85.0 | deg | no | context - day when the solar zenith angle is at most this |
 | `context.sza_night_min_deg` | 100.0 | deg | no | context - night when the solar zenith angle is at least this (terminator in between) |
 | `h1.launch_gap_min` | 60.0 | min | no | H1 - an hour starting more than this after all earlier hours of the run ended begins a new launch (driver process) |
+| `reductions.quantiles` | [5.0, 50.0, 95.0] | % | yes | Tier R - ensemble quantiles stored for the profiles at each reference point |

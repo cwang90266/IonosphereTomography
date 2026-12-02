@@ -1,6 +1,6 @@
 # Run evaluation — operator's guide
 
-For the people running the post-processing on the server. It covers what exists so far (milestones M0–M3) and
+For the people running the post-processing on the server. It covers what exists so far (milestones M0–M4) and
 grows with each milestone; the full cycle with archiving support is completed in M7. Background and
 definitions: `Documentation/Run_Evaluation_Database_Plan.md` (Section 4.6 describes the concept of
 operations).
@@ -90,7 +90,22 @@ python -m Postprocessing.run_evaluation.cli registry check registry_check_<date>
    It can be stopped (Ctrl-C) and started again at any time; finished hours are not redone.
 4. **Check** coverage and failures:
    `python -m Postprocessing.run_evaluation.cli report --store DB`
-5. (From M4 on: archive the staged folders back before deleting them — see the plan, Section 4.6.4.)
+   The end of the report is the **"To archive"** list: runs whose `postproc/` folders now hold results that
+   exist nowhere else.
+5. **Verify** the postproc output: `python -m Postprocessing.run_evaluation.cli verify-postproc --results-root STAGING`
+6. **Archive (manual):** copy the listed run folders back to network storage, keeping file times:
+   `rsync -a STAGING/<run> NETWORK/` (only the new `postproc/` subfolders are actually transferred).
+   Then either let the tool check the copy and tick the runs off:
+   `python -m Postprocessing.run_evaluation.cli verify-archive --archive NETWORK --results-root STAGING --store DB`
+   or tick them off by hand: `mark-archived RUN ... --reason "copied by <name>" --store DB`.
+7. **Clear** a run from STAGING only once it is off the "To archive" list.
+
+**Phase 0 (once):** existing npz extracts made by `Run_Scoring/extract_run_diagnostics.py` are copied into
+their runs with `import-npz --npz-dir DIR --run-folder STAGING/<run> --store DB` (one run per call). They are
+then used for the hours whose ensembles are no longer available, and appear on the "To archive" list.
+
+**Cost of `reductions`** (Tier R): dominated by decoding each style's ensembles. Minutes per condition and
+style for ANCHOR; the products are small (under 1 MB per condition and style).
 
 `--runs RUN ...` and `--hours HOUR ...` restrict any of these to part of the staged data.
 
@@ -128,5 +143,7 @@ Rows computed with an older definition or parameter set are left out of the expo
 | `UNSTABLE` in the validation summary | The ISR/ionosonde NmF2 ratio scatters by more than 0.1 dex within a campaign; comparisons against the calibrated ISR carry a warning. Report it to the analyst. |
 | `validation data do not match the database's validation list` | A validation file was changed or moved since it was imported. Re-import `validation.yaml` with a reason. |
 | `status=error` rows in `report` | The error text is in the `error` column (`table` or the Parquet files). Fix the cause, then `extract --retry-failed`. |
+| `warning: ... file times look reset by the copy` | The run was staged without keeping file times; the code version (H1) cannot be dated. Re-stage with `rsync -a` (or `cp -p`). |
+| `verify-postproc` reports `checksum differs` / `missing` | A postproc file was changed or deleted after it was written. Re-run `extract --force --extractors reductions` for that run. |
 | `status=unavailable` | A required input does not exist for that hour (e.g. no saved ensembles). Not retried; it is a coverage limit of that run. |
 | `warning: ... staged run(s) not in the registry` | Those runs are processed with configuration parsed from the folder name. Add them to the registry. |

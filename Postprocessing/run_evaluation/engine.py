@@ -174,7 +174,8 @@ def extract(db: Database, roots, extractors=None, runs=None, hours=None, force=F
     versions = {m.NAME: version_key(m, params, validation) for m in mods}
     commit = code_commit()
     host = socket.gethostname()
-    shared = Shared(params=params, registry=registry, validation=validation)
+    shared = Shared(params=params, registry=registry, validation=validation, store_root=db.root,
+                    code_commit=commit, params_hash=db.params_hash, versions=versions)
     counts = {m.NAME: {} for m in mods}
     buffers = {m.NAME: [] for m in mods}
 
@@ -190,6 +191,8 @@ def extract(db: Database, roots, extractors=None, runs=None, hours=None, force=F
             log("[extract] validation products updated")
         done = {m.NAME: db.tables.done(m.NAME) for m in mods}
         todo = _staged(roots, runs, hours)
+        for w in staging_time_warnings(todo):
+            log(f"[extract] warning: {w}")
         unregistered = sorted({h.parent.name for h in todo} - set(registry)) if registry else []
         if unregistered:
             log(f"[extract] warning: {len(unregistered)} staged run(s) not in the registry "
@@ -325,6 +328,116 @@ def registry_check(db: Database, out: Path | None = None) -> pd.DataFrame:
     if out is not None:
         write_sheet(out, db.registry, inv, issues, stations)
     return issues
+
+
+# ---- staging, postproc/ and archiving support (milestone M4; plan 4.6.4) -----------------------
+def staging_time_warnings(hours: list[Path], fresh_days: float = 2.0, span_s: float = 120.0) -> list[str]:
+    """Runs whose file times look reset by a plain copy: every hour's hourly_summary.csv written within
+    ``span_s`` seconds of each other, and recently. File times are evidence for H1 (plan 5.1)."""
+    by_run: dict = {}
+    for h in hours:
+        p = h / "hourly_summary.csv"
+        if p.exists():
+            by_run.setdefault(h.parent.name, []).append(p.stat().st_mtime)
+    now, out = time.time(), []
+    for run, ts in by_run.items():
+        if len(ts) >= 3 and max(ts) - min(ts) < span_s and now - max(ts) < fresh_days * 86400:
+            out.append(f"{run}: file times look reset by the copy (all hours written within {span_s:.0f} s, "
+                       f"recently); copy with `rsync -a` / `cp -p` to keep them (needed for code_version)")
+    return out
+
+
+def to_archive(db: Database) -> pd.DataFrame:
+    """Hours whose postproc/ content was written after they were last marked archived, per run."""
+    w = db.tables.read("postproc_files", latest=False)
+    if w.empty:
+        return pd.DataFrame(columns=["run_label", "n_hours", "n_files", "last_written_utc"])
+    w = w.groupby(KEY)["extracted_utc"].max().rename("written").reset_index()
+    a = db.tables.read("archived", latest=False)
+    if len(a):
+        a = a.groupby(KEY)["extracted_utc"].max().rename("archived").reset_index()
+        w = w.merge(a, on=KEY, how="left")
+        w = w[w["archived"].isna() | (w["written"] > w["archived"])]
+    files = db.tables.read("postproc_files", latest=False)
+    files = files.assign(_k=files["hour"] + "/" + files["path"])
+    nf = files.groupby("run_label")["_k"].nunique().rename("n_files")
+    out = w.groupby("run_label").agg(n_hours=("hour", "size"), last_written_utc=("written", "max")).reset_index()
+    return out.merge(nf, on="run_label", how="left")[["run_label", "n_hours", "n_files", "last_written_utc"]]
+
+
+def _archived_rows(db: Database, run_hours, method: str, note: str) -> int:
+    rows = [dict(run_label=r, hour=h, extractor="archived", extracted_utc=utc_now(), session_id=db.session_id,
+                 host=socket.gethostname(), status="ok", error="", method=method, note=note) for r, h in run_hours]
+    if rows:
+        db.tables.append("archived", rows, db.session_id)
+    return len(rows)
+
+
+def mark_archived(db: Database, runs: list[str], reason: str, break_stale_lock=False) -> int:
+    """Mark every pending hour of the given runs as archived (the coworker ticked them off by hand)."""
+    pend = db.tables.read("postproc_files", latest=False)
+    hours = sorted({(r, h) for r, h in zip(pend.get("run_label", []), pend.get("hour", [])) if r in set(runs)})
+    with db.lock("mark-archived", break_stale_lock):
+        return _archived_rows(db, hours, "mark-archived", reason)
+
+
+def verify_postproc(roots, runs=None, hours=None) -> pd.DataFrame:
+    """Every staged hour with a postproc/ folder: problems against its manifest."""
+    from . import postproc
+    rows = []
+    for h in _staged(roots, runs, hours):
+        if not postproc.postproc_dir(h).exists():
+            continue
+        probs = postproc.verify(h)
+        rows.append(dict(run_label=h.parent.name, hour=h.name, ok=not probs, problems="; ".join(probs)))
+    return pd.DataFrame(rows, columns=["run_label", "hour", "ok", "problems"])
+
+
+def verify_archive(db: Database, archive_root: Path, roots, break_stale_lock=False) -> pd.DataFrame:
+    """Compare the archived copies of the 'to archive' runs (under ``archive_root``, typed at the time, not
+    stored) with the staged manifests; hours whose every postproc file matches are marked archived."""
+    from . import postproc
+    pending = to_archive(db)
+    rows, ok_hours = [], []
+    staged = {(h.parent.name, h.name): h for h in _staged(roots)}
+    for run in pending["run_label"]:
+        for (r, hr), h in sorted(staged.items()):
+            if r != run or not postproc.postproc_dir(h).exists():
+                continue
+            probs = postproc.compare_archive(h, Path(archive_root) / r / hr)
+            rows.append(dict(run_label=r, hour=hr, ok=not probs, problems="; ".join(probs)))
+            if not probs:
+                ok_hours.append((r, hr))
+    with db.lock("verify-archive", break_stale_lock):
+        _archived_rows(db, ok_hours, "verify-archive", "")
+    return pd.DataFrame(rows, columns=["run_label", "hour", "ok", "problems"])
+
+
+def import_npz(db: Database, npz_dir: Path, run_root: Path, overwrite: bool = False, break_stale_lock=False,
+               log=print) -> int:
+    """Phase 0: copy existing npz extracts (<hour>.npz) into <run_root>/<hour>/postproc/npz/, record them in
+    the manifests, and add them to the 'to archive' list."""
+    from . import postproc
+    n, rows = 0, []
+    for f in sorted(Path(npz_dir).glob("*.npz")):
+        h = Path(run_root) / f.stem
+        if not h.is_dir():
+            log(f"[import-npz] skip {f.name}: no hour folder {h}")
+            continue
+        dest = postproc.postproc_dir(h) / "npz" / f.name
+        if dest.exists() and not overwrite:
+            continue
+        e = postproc.copy_in(h, f"npz/{f.name}", f, dict(extractor="import-npz", source=str(f.name),
+                                                           imported_utc=utc_now()))
+        rows.append(dict(run_label=Path(run_root).name, hour=h.name, extractor="import-npz", extracted_utc=utc_now(),
+                         session_id=db.session_id, host=socket.gethostname(), status="ok", error="",
+                         path=f"npz/{f.name}", sha256=e["sha256"], bytes=e["bytes"]))
+        n += 1
+    if rows:
+        with db.lock("import-npz", break_stale_lock):
+            db.tables.append("postproc_files", rows, db.session_id)
+    log(f"[import-npz] {n} npz files copied into {run_root}")
+    return n
 
 
 # ---- validation data products (milestone M2) -------------------------------------------------

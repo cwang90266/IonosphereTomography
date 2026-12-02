@@ -163,3 +163,8 @@ h1.launch_gap_min:
   unit: min
   description: H1 - an hour starting more than this after all earlier hours of the run ended begins a new launch (driver process)
   needs_staging: false
+reductions.quantiles:
+  default: [5.0, 50.0, 95.0]
+  unit: "%"
+  description: Tier R - ensemble quantiles stored for the profiles at each reference point
+  needs_staging: true
