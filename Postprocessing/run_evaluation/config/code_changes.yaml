@@ -1,0 +1,17 @@
+# Code changes and output fingerprints for H1 (code_version; plan Section 5.1).
+# Hand-maintained. Changing this file changes the code_version definition (its hash enters the version key).
+#
+# changes: result-affecting changes; every hour gets has_<name> = whether the commit is an ancestor of the
+#          code the hour ran with (git merge-base --is-ancestor).
+# fingerprints: output features first written by a known commit; their presence bounds the version from below.
+#          kind: column (a column of an hour-folder CSV) | file (a file name pattern in a condition folder)
+changes:
+  - {name: diagonal_boost, commit: 35d49b6, description: diagonal covariance boosting of the IRI ensemble}
+  - {name: progressive_boost, commit: ee9a706, description: altitude-tapered (progressive) diagonal boosting}
+  - {name: spline_style, commit: 16ceafe, description: SPLINE parameterization style with optimized knots}
+  - {name: boost_nan_fix, commit: c20856e, description: fix of NaN propagation from IRI2020 sentinel densities in the diagonal boost}
+fingerprints:
+  - {kind: column, file: hourly_summary.csv, column: boost_log_space, commit: 35d49b6}
+  - {kind: column, file: hourly_summary.csv, column: boost_taper_floor, commit: ee9a706}
+  - {kind: column, file: hourly_summary.csv, column: initial_edp_source, commit: 36b7bc3}
+  - {kind: file, pattern: "*_SPLINE_parameterized.nc", commit: 16ceafe}

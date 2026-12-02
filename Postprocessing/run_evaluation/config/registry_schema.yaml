@@ -1,0 +1,116 @@
+# Run registry schema (plan Section 5). One entry per configuration key.
+#   description  what the key means (shown in the coworkers' sheet and the registry guide)
+#   unit         unit of the value
+#   type         float | int | str | bool | list
+#   scope        run      : applies to every condition of the run
+#                boosted  : applies to the boosted condition only; null in the effective configuration of
+#                           no_boost (plan Section 3.1)
+#   checked_against  where the run's own files record the value (validate compares them); absent = only the
+#                    registry knows it
+#   where_to_find    hint for whoever fills the value in
+site:
+  description: validation site at the ROI centre (MIL, TRO, SVL, ...)
+  unit: ""
+  type: str
+  scope: run
+  checked_against: ROI centre (accepted_ro_observations.nc) vs station coordinates in the validation list
+  where_to_find: run label (MIL / TRO) or the ROI centre
+roi_radius_km:
+  description: radius of the region of interest
+  unit: km
+  type: float
+  scope: run
+  checked_against: roi_radius_km attribute of accepted_ro_observations.nc
+  where_to_find: run label (ROI2000kmRadius, R2k) or the run's files
+obs_sigma_tecu:
+  description: TEC observation error standard deviation used in the assimilation
+  unit: TECU
+  type: float
+  scope: run
+  where_to_find: driver script settings in the server branch pre-update commits; run label (Obs5, 10TECUObsErr)
+ro_los_fraction_required:
+  description: minimum fraction of each ray's path below the LEO that must lie inside the ROI
+  unit: ""
+  type: float
+  scope: run
+  checked_against: roi_fraction_required attribute of accepted_ro_observations.nc
+  where_to_find: run label (LOSfrac0p65, AreaInclusion100 = 1.0) or the run's files
+iri_sampling_scale:
+  description: scale of the IRI input sampling windows relative to the default (hour +-3 h, F10.7/ap +-30 d, IG/Rz +-12 months)
+  unit: ""
+  type: float
+  scope: run
+  checked_against: hour_sample_range attribute of edp_samples.nc divided by 3
+  where_to_find: run label (IRIScale3, IRITuningScale3) or the run's files
+pca_retention_scale:
+  description: scale of the PCA retention / discard threshold relative to the default (PCA styles only)
+  unit: ""
+  type: float
+  scope: run
+  where_to_find: run label (PCAdisScale100, PCARetentionScale10) and the driver script
+n_ensemble:
+  description: ensemble size
+  unit: ""
+  type: int
+  scope: run
+  checked_against: nSample attribute of edp_samples.nc
+  where_to_find: the run's files
+styles:
+  description: parameterization styles run
+  unit: ""
+  type: list
+  scope: run
+  checked_against: styles with saved outputs in the hour folders
+  where_to_find: the run's folders
+spline_transform:
+  description: transform of the SPLINE style (linear, log10, pow1p1, pow2)
+  unit: ""
+  type: str
+  scope: run
+  checked_against: Parameterization_Spline_fit_space and Parameterization_Spline_alpha of *_SPLINE_parameterized.nc
+  where_to_find: run label (LinearSpline, Log10Spline, PowerLaw1p1Spline, PowerLaw2Spline) or the run's files
+pow_alpha:
+  description: power-law exponent of the PCA *_pow styles
+  unit: ""
+  type: float
+  scope: run
+  where_to_find: driver script; code default at the time of the run
+boost_amplitude:
+  description: diagonal boost amplitude
+  unit: ""
+  type: float
+  scope: boosted
+  checked_against: boost_amplitude of the boosted row of hourly_summary.csv
+  where_to_find: run label (Op3Boost = 0.3, BOp3) or hourly_summary.csv
+boost_horizontal_scale_km:
+  description: horizontal smoothing radius of the diagonal boost
+  unit: km
+  type: float
+  scope: boosted
+  where_to_find: run label (200kmHorizontalBoostScale); otherwise the code default at the time of the run (500 km assumed)
+boost_log_space:
+  description: whether the boost is applied in log space
+  unit: ""
+  type: bool
+  scope: boosted
+  checked_against: boost_log_space of the boosted row of hourly_summary.csv
+  where_to_find: hourly_summary.csv
+period:
+  description: dates covered by the run
+  unit: ""
+  type: str
+  scope: run
+  where_to_find: hour folder names
+hours:
+  description: expected hour folders (YYYY-MM-DD_HHMMHHMM)
+  unit: ""
+  type: list
+  scope: run
+  checked_against: hour folders found
+  where_to_find: the run's folders
+notes:
+  description: free text (purpose of the run, known problems, superseded by ...)
+  unit: ""
+  type: str
+  scope: run
+  where_to_find: ""

@@ -1300,8 +1300,24 @@ def _spline_encode(density: np.ndarray, hyper_params: dict) -> np.ndarray:
 Parameterization_Style = Literal[
     'raw', 'density_10ex', 'ANCHOR', 'PCA_1D', 'PCA_3D', 'PCA_1D_10ex', 'PCA_3D_10ex',
     'PCA_1D_10ex_ISR', 'PCA_1D_pow', 'PCA_3D_pow', 'SPLINE',
+    'SPLINE_Linear', 'SPLINE_log10', 'SPLINE_pow1p1', 'SPLINE_pow_2',
 ]
-"""``PCA_1D_10ex_ISR`` (ISR_Integration_Plan.md Section 4.1.2): mechanically
+"""``SPLINE_Linear``/``SPLINE_log10``/``SPLINE_pow1p1``/``SPLINE_pow_2``
+(2026-12-02 user request): named aliases for ``'SPLINE'``, one per grid
+file flavor (``Spline_Basis/grid_files/grid_h60_dvar_{linear,log10,
+pow_alpha1p1,pow_alpha2}_n14_full.json``) -- see
+:func:`is_spline_style`/``Parameterized_EDPSamples.__init__`` for why
+these exist as distinct *names* despite all resolving to the exact same
+underlying ``EDP_Parameterization(style='SPLINE', ...)`` code path. Before
+these existed, every flavor shared the literal name ``'SPLINE'``, which
+meant two flavors could never appear in the same ``cfg.styles`` list --
+not because they needed different *sample* altitude grids (they already
+share one: all 4 driver scripts use the same ``np.arange(60.0, 901.0,
+10.0)``), but because every style-keyed dict in this package
+(``parameterizations[style]``, ``results_by_style[style]``, etc.) would
+collide on the one shared name.
+
+``PCA_1D_10ex_ISR`` (ISR_Integration_Plan.md Section 4.1.2): mechanically
 identical to ``PCA_1D_10ex`` (1-D, log10-space PCA parameterization) --
 the only difference is where the basis comes from. Unlike every other PCA
 style, it never fits a basis from the ensemble it's given; it always
@@ -1312,6 +1328,19 @@ name (rather than just passing an ISR-sourced ``PCA`` under the
 ``PCA_1D_10ex`` name) keeps side-by-side comparisons unambiguous -- see
 ``Parameterized_EDPSamples.__init__``'s enforcement of "always supplied,
 never fit" for this style specifically."""
+
+SPLINE_STYLE_ALIASES: tuple[str, ...] = ('SPLINE_Linear', 'SPLINE_log10', 'SPLINE_pow1p1', 'SPLINE_pow_2')
+"""Every named grid-flavor alias for ``'SPLINE'`` -- see
+``Parameterization_Style``'s docstring."""
+
+
+def is_spline_style(style: str) -> bool:
+    """True for the literal ``'SPLINE'`` style or any of its
+    ``SPLINE_STYLE_ALIASES`` grid-flavor names -- the one place both
+    ``Parameterized_EDPSamples.__init__`` and
+    ``EDP_Parameterization``-adjacent per-style branching should check,
+    so a new alias can't drift out of sync between the two."""
+    return style == 'SPLINE' or style in SPLINE_STYLE_ALIASES
 
 
 @dataclass
@@ -1685,6 +1714,7 @@ class Parameterized_EDPSamples:
         'PCA_1D_pow': lambda E: ('nPCA', E.DIM_GEO, E.DIM_SAMPLE),
         'PCA_3D_pow': lambda E: ('nPCA', E.DIM_SAMPLE),
         'SPLINE': lambda E: ('nSpline', E.DIM_GEO, E.DIM_SAMPLE),
+        **{alias: (lambda E: ('nSpline', E.DIM_GEO, E.DIM_SAMPLE)) for alias in SPLINE_STYLE_ALIASES},
     }
 
     def __init__(self, EDP: EDPSamples, style: Parameterization_Style = 'density_10ex',
@@ -1728,10 +1758,10 @@ class Parameterized_EDPSamples:
             # PCA fit that would otherwise be wasted.
             EDP_Parameterization._check_alpha(style, hyper_params)
 
-        is_spline = style == 'SPLINE'
+        is_spline = is_spline_style(style)
         if is_spline and 'Spline_B' not in hyper_params and 'grid_file_path' not in hyper_params:
             raise ValueError(
-                "Parameterization style 'SPLINE' requires either 'grid_file_path' (to fit a "
+                f"Parameterization style '{style}' requires either 'grid_file_path' (to fit a "
                 "basis+coefficients fresh from this dataset's own ensemble, plan Phase 6) or an "
                 "already-resolved 'Spline_B'/'Spline_mean'/'Spline_grid'/'Spline_fit_space' in "
                 "hyper_params (e.g. reloaded from a netCDF this class itself saved)."
@@ -1804,7 +1834,15 @@ class Parameterized_EDPSamples:
             new_vars['Spline_mean'] = ((EDPSamples.DIM_HEIGHT, EDPSamples.DIM_GEO), hyper_params['Spline_mean'])
             new_vars['Spline_grid'] = (('nSplineGrid',), hyper_params['Spline_grid'])
 
-        parameterization = EDP_Parameterization(style=style, hyper_params=hyper_params)
+        # EDP_Parameterization itself only knows the literal 'SPLINE' core
+        # style -- every flavor-specific behavior (fit_space, knot
+        # placement) already comes through hyper_params, so a named alias
+        # (e.g. 'SPLINE_pow1p1') is translated to 'SPLINE' here, right at
+        # the boundary; self.style below keeps the original alias for
+        # output file naming/attrs/plot titles, so side-by-side flavors in
+        # one run stay distinguishable.
+        core_style = 'SPLINE' if is_spline else style
+        parameterization = EDP_Parameterization(style=core_style, hyper_params=hyper_params)
         alt_arg = altitude if parameterization.needs_altitude else None
         if param_vec is None:
             param_vec = parameterization.get_parameter(edps, alt=alt_arg)
@@ -2007,7 +2045,7 @@ class Parameterized_EDPSamples:
         altitude = self.EDPSamples.altitude
         edps = self.EDPSamples.edps
 
-        if self.style in ('PCA_3D', 'PCA_3D_10ex', 'PCA_3D_pow', 'SPLINE'):
+        if self.style in ('PCA_3D', 'PCA_3D_10ex', 'PCA_3D_pow') or is_spline_style(self.style):
             # PCA_3D's basis mixes altitude and geolocation jointly, and
             # SPLINE's per-column basis varies by column (through each
             # column's own topside scale height) -- in both cases a single

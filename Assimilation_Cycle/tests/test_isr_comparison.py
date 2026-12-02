@@ -193,6 +193,25 @@ def _match(batch_index, isr_density, isr_time="2026-01-01T00:00:00", n_height=4,
     )
 
 
+class TestElectronDensityXlim:
+    def test_computes_1p25x_the_peak_across_arrays(self):
+        xlim = isrc._electron_density_xlim(
+            np.array([1e10, 3e10]), np.array([2e10, 5e10, np.nan]),
+        )
+        assert xlim == (0.0, 1.25 * 5e10)
+
+    def test_ignores_none_arrays(self):
+        xlim = isrc._electron_density_xlim(None, np.array([4e10]), None)
+        assert xlim == (0.0, 1.25 * 4e10)
+
+    def test_returns_none_when_everything_is_none_or_nan(self):
+        assert isrc._electron_density_xlim(None, None) is None
+        assert isrc._electron_density_xlim(np.array([np.nan, np.nan])) is None
+
+    def test_returns_none_for_empty_array(self):
+        assert isrc._electron_density_xlim(np.array([])) is None
+
+
 class TestPooledRmse:
     def test_matches_hand_computed_rmse(self):
         model_altitude = np.array([100.0, 200.0, 300.0, 400.0])
@@ -281,6 +300,31 @@ class TestPlotsRun:
         ax = isrc.plot_isr_nearest_point_comparison_cross_style(matches_by_style, model_altitude, isr_altitude)
         assert len(ax.lines) >= 3  # 2 styles' analysis lines + the ISR line
 
+    def test_nearest_point_cross_style_plot_draws_prior_line_and_sets_xlim(self):
+        """2026-12-02 user request: a single shared prior/forecast line
+        (from the first style's match) plus an explicit x-axis limit of
+        1.25x the highest plotted mean/median curve."""
+        isr_altitude = np.array([100.0, 200.0, 300.0])
+        model_altitude = np.linspace(90.0, 400.0, 10)
+        match_a = _match(0, isr_density=np.array([1e10, 2e10, 1.5e10]), n_height=10, seed=1)
+        match_b = _match(0, isr_density=np.array([1e10, 2e10, 1.5e10]), n_height=10, seed=2)
+        matches_by_style = {"A": match_a, "B": match_b}
+
+        ax = isrc.plot_isr_nearest_point_comparison_cross_style(matches_by_style, model_altitude, isr_altitude)
+
+        prior_lines = [l for l in ax.lines if l.get_label() == "prior (forecast) mean"]
+        assert len(prior_lines) == 1
+        forecast_mean = match_a.forecast_profile.mean(axis=-1)   # first style ("A") provides the shared prior
+        np.testing.assert_allclose(prior_lines[0].get_xdata(), forecast_mean)
+
+        expected_peak = max(
+            match_a.isr_density.max(), forecast_mean.max(),
+            match_a.analysis_profile.mean(axis=-1).max(), match_b.analysis_profile.mean(axis=-1).max(),
+        )
+        xlim = ax.get_xlim()
+        assert xlim[0] == 0.0
+        np.testing.assert_allclose(xlim[1], 1.25 * expected_peak)
+
     def test_range_plot_runs(self):
         isr = self._isr_dataset()
         model_altitude = np.linspace(90.0, 400.0, 10)
@@ -307,6 +351,35 @@ class TestPlotsRun:
             matches_by_style, isr, "2026-01-01T00:00:00", "2026-01-01T05:00:00", model_altitude,
         )
         assert ax is not None
+
+    def test_range_cross_style_plot_draws_one_prior_line_per_batch_and_sets_xlim(self):
+        """2026-12-02 user request: one prior/forecast line per batch
+        (from the first style's match for that batch) plus an explicit
+        x-axis limit of 1.25x the highest plotted mean/median curve."""
+        isr = self._isr_dataset()
+        model_altitude = np.linspace(90.0, 400.0, 10)
+        matches_a = [_match(i, isr_density=None, n_height=10, seed=i) for i in range(2)]
+        matches_b = [_match(i, isr_density=None, n_height=10, seed=i + 10) for i in range(2)]
+        matches_by_style = {"A": matches_a, "B": matches_b}
+
+        ax = isrc.plot_isr_range_comparison_cross_style(
+            matches_by_style, isr, "2026-01-01T00:00:00", "2026-01-01T05:00:00", model_altitude,
+        )
+
+        prior_lines = [l for l in ax.lines if l.get_linestyle() == ":"]
+        assert len(prior_lines) == 2   # one per batch_index (0 and 1), from style "A" (first in the dict)
+        labeled = [l for l in prior_lines if l.get_label() == "prior (forecast)"]
+        assert len(labeled) == 1   # only the first batch's line carries the legend label
+
+        isr_mean_in_window = isr.density.mean(axis=1)   # every timestamp in self._isr_dataset() is in-window
+        expected_peak = max(
+            isr_mean_in_window.max(),
+            *(m.forecast_profile.mean(axis=-1).max() for m in matches_a),
+            *(m.analysis_profile.mean(axis=-1).max() for m in matches_a + matches_b),
+        )
+        xlim = ax.get_xlim()
+        assert xlim[0] == 0.0
+        np.testing.assert_allclose(xlim[1], 1.25 * expected_peak)
 
     def test_pooled_rmse_plots_run(self):
         model_altitude = np.array([100.0, 200.0, 300.0])
@@ -786,6 +859,31 @@ class TestReplotIsrComparisonTree:
             assert Path(f"synthrun_isr_comparison/{style}/pooled_rmse.png") in written_set
             assert (tmp_path / f"synthrun_isr_comparison/{style}/pooled_rmse.csv").exists()
 
+        for batch in (0, 1):
+            assert Path(f"synthrun_isr_comparison_cross_style/nearest_point/batch{batch:04d}.png") in written_set
+        assert Path("synthrun_isr_comparison_cross_style/range_comparison.png") in written_set
+
+    def test_writes_cross_style_plots_for_a_single_style_run(self, tmp_path):
+        """Regression test (2026-12-02): a run with only one style used
+        to be silently skipped for the cross-style plots (an old `len(...)
+        > 1` guard), leaving a stale/missing PNG behind on any re-run --
+        inconsistent with package_run.py's own inline cross-style block,
+        which has no such restriction and writes these plots for a
+        single-style run too."""
+        altitude, edp = _write_synthetic_run(tmp_path, label="synthrun", styles=("raw",))
+        isr_path = tmp_path / "isr.nc"
+        _write_synthetic_isr_file(
+            isr_path, n_time=3, n_alt=5, station_lat=5.0, station_lon=0.0,
+            start="2026-01-01T00:30:00", with_extrema=True,
+        )
+        with xr.open_dataset(isr_path) as ds:
+            ds = ds.load()
+        ds = ds.assign(altitude=(("altitude_gate",), altitude.copy()))
+        ds.to_netcdf(isr_path, mode="w")
+
+        written = isrc.replot_isr_comparison_tree(tmp_path, isr_path)
+
+        written_set = {p.relative_to(tmp_path) for p in written}
         for batch in (0, 1):
             assert Path(f"synthrun_isr_comparison_cross_style/nearest_point/batch{batch:04d}.png") in written_set
         assert Path("synthrun_isr_comparison_cross_style/range_comparison.png") in written_set
