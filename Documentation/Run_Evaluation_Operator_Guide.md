@@ -1,0 +1,166 @@
+# Run evaluation — operator's guide
+
+For the people running the post-processing on the server. It covers what exists so far (milestones M0–M6) and
+grows with each milestone; the full cycle with archiving support is completed in M7. Background and
+definitions: `Documentation/Run_Evaluation_Database_Plan.md` (Section 4.6 describes the concept of
+operations).
+
+All commands are run from the repository's top folder:
+
+```
+python -m Postprocessing.run_evaluation.cli <command> --store DB ...
+```
+
+`DB` is the database folder on the server's local disk. It must **not** be inside the staging area.
+
+## 1. Installation (once per machine)
+
+The tool uses the repository's environment plus `pyarrow`, `PyYAML` and `openpyxl` (`duckdb` is optional).
+
+```
+pipenv install                                   # if the server uses the Pipfile
+pip install -r Documentation/requirements.txt    # if it uses requirements.txt
+```
+
+Check: `python -m pytest Postprocessing/run_evaluation/tests -q` should end with "passed".
+
+## 2. Creating the database (once)
+
+```
+python -m Postprocessing.run_evaluation.cli init --store DB
+python -m Postprocessing.run_evaluation.cli validation import validation.yaml --reason "initial list" --store DB
+python -m Postprocessing.run_evaluation.cli registry import run_registry_MIL_Aug2025.yaml --reason "initial registry" --store DB
+```
+
+`validation.yaml` lists the ISR and ionosonde files with their paths on the server:
+
+```
+stations:
+  - {id: MIL_ISR,  type: isr,       code: MIL, path: /path/on/server/MILISR2025_nonan.nc, isr_calibration: suspect}
+  - {id: MIL_IONO, type: ionosonde, code: MIL, path: /path/on/server/MILIonosonde_Ne_Aug2530_2025.nc}
+  - {id: TRO_ISR,  type: isr,       code: TRO, path: /path/on/server/TROISR2025_nonan.nc}
+  - {id: TRO_IONO_MAY, type: ionosonde, code: TRO, path: /path/on/server/TROIonosonde_Ne_May1821_2025.nc}
+  - {id: TRO_IONO_OCT, type: ionosonde, code: TRO, path: /path/on/server/TROIonosonde_Ne_Oct1417_2025.nc}
+```
+
+* `code` pairs an ISR with the ionosondes of the same site. Several ionosonde files (campaigns) per site are
+  fine; each is its own calibration period.
+* For ionosondes, list the **profile** files (`*Ionosonde_Ne_*.nc`), not the peak-only files
+  (`MILIONO_*.nc`): the shape comparisons need the profiles.
+* `isr_calibration: suspect` (default `ok`) makes the comparisons use the ionosonde-calibrated ISR profile.
+  `nmf2_reference` (`isr` or `ionosonde`) defaults to `ionosonde` for a suspect ISR.
+
+Every import needs a `--reason`; it is recorded in the database's change log. After the import the
+validation products are computed (a few seconds per site) and a summary is printed, e.g.
+
+```
+[validation] MIL_ISR: 768 profiles, 1346 filled cells detected (file: 1346), 894 interior runs, ...
+[validation] H8 MIL MIL_IONO#0: 61 matched profiles, c = 1.314 (log10 +0.119), IQR 0.035 dex
+```
+
+Check that the filled-cell count matches the file's own count where the file gives one, and look for
+`UNSTABLE` (the ISR calibration factor varies by more than 0.1 dex within a campaign). To look at the
+products: `validation export validation_products.xlsx --store DB`. They are recomputed automatically when a
+validation file or one of their parameters changes; `validation derive --force` recomputes them by hand.
+
+## 3. Inventory and registry check (whenever runs are added or the registry is updated)
+
+```
+python -m Postprocessing.run_evaluation.cli inventory --roots ARCHIVE_ROOT [ARCHIVE_ROOT ...] --deep --store DB
+python -m Postprocessing.run_evaluation.cli registry check registry_check_<date>.xlsx --store DB
+```
+
+* `inventory` lists every run folder under the roots: hours, conditions, styles, and the configuration
+  recorded in the run's files.
+* `--deep` also reads the headers of the large files (ensemble size, IRI sampling, spline transform). Use it
+  on local disk. On a network or Drive mount, leave it out: opening those files can download them whole.
+* `registry check` writes the workbook for the coworkers completing the registry (see
+  `Documentation/Run_Registry_Guide.md`). When it comes back:
+  `registry import registry_check_<date>.xlsx --reason "..." --store DB`, then run the check again.
+* `registry export FILE.yaml` writes the current registry as YAML, for the repository.
+
+## 4. One processing session
+
+1. **Stage** the chosen run folders on the server's disk, keeping file times:
+   `rsync -a NETWORK/<run_folder> STAGING/`
+2. **Preview** what will be computed (nothing is written):
+   `python -m Postprocessing.run_evaluation.cli plan --store DB --results-root STAGING`
+3. **Extract**:
+   `python -m Postprocessing.run_evaluation.cli extract --store DB --results-root STAGING`
+   It can be stopped (Ctrl-C) and started again at any time; finished hours are not redone.
+4. **Check** coverage and failures:
+   `python -m Postprocessing.run_evaluation.cli report --store DB`
+   The end of the report is the **"To archive"** list: runs whose `postproc/` folders now hold results that
+   exist nowhere else.
+5. **Verify** the postproc output: `python -m Postprocessing.run_evaluation.cli verify-postproc --results-root STAGING`
+6. **Archive (manual):** copy the listed run folders back to network storage, keeping file times:
+   `rsync -a STAGING/<run> NETWORK/` (only the new `postproc/` subfolders are actually transferred).
+   Then either let the tool check the copy and tick the runs off:
+   `python -m Postprocessing.run_evaluation.cli verify-archive --archive NETWORK --results-root STAGING --store DB`
+   or tick them off by hand: `mark-archived RUN ... --reason "copied by <name>" --store DB`.
+7. **Clear** a run from STAGING only once it is off the "To archive" list.
+
+**Phase 0 (once):** existing npz extracts made by `Run_Scoring/extract_run_diagnostics.py` are copied into
+their runs with `import-npz --npz-dir DIR --run-folder STAGING/<run> --store DB` (one run per call). They are
+then used for the hours whose ensembles are no longer available, and appear on the "To archive" list.
+
+**Cost of `reductions`** (Tier R): dominated by decoding each style's ensembles. Minutes per condition and
+style for ANCHOR; the products are small (under 1 MB per condition and style).
+
+`--runs RUN ...` and `--hours HOUR ...` restrict any of these to part of the staged data.
+
+**Order and tiers.** `extract` always runs the extractors that read run files first, then `reductions` (Tier R,
+writes `postproc/`), then the metrics computed from Tier R (Tier M: `ensemble_info`, `tec_stats`, `edp_stats`,
+`peaks`). Tier M metrics are recomputed automatically when the Tier R products change.
+
+**On-demand diagnostics.** `s11b` (best robust fit of the hour's TEC; several minutes and a few GB per hour and
+style) is never run by default. Run it for selected hours: `extract --extractors s11b --runs RUN --hours HOUR ...`.
+A profile is flagged `ro_inconsistent` only when it is an outlier among the hour's profiles (robust z > 3.5)
+and its misfit exceeds the observation error (`s11b.rms_min`).
+
+**Without staging.** After a parameter change or a new Tier M metric, recompute from the database's copy of the
+Tier R products, with nothing staged:
+
+```
+python -m Postprocessing.run_evaluation.cli plan    --store DB --from-store
+python -m Postprocessing.run_evaluation.cli extract --store DB --from-store
+```
+
+**What one hour costs** (4,000 km run, local disk): about 1 minute for the hour-level extractors
+(`code_version`, `counts`, `ray_geometry`, `context`, `coverage`, `hour_rank`) and about 3 GB of memory at
+the peak (`hour_rank`). Run at most `memory / 3.5 GB` sessions in parallel. `code_version` reads the
+`hourly_summary.csv` of every hour of a run once per session (to find the launches), so the first hour of each
+run takes a little longer. `hour_rank` needs the observation error of each run (`obs_sigma_tecu` in the
+registry, or `ObsN` / `NTECUObsErr` in the folder name); without it the spectrum is stored and the ranks are
+left empty until the registry is completed (no re-staging needed).
+
+## 5. Changing a parameter
+
+```
+python -m Postprocessing.run_evaluation.cli params show --store DB
+python -m Postprocessing.run_evaluation.cli params set peaks.f_top_km=500 --reason "why" --store DB
+python -m Postprocessing.run_evaluation.cli plan --store DB --results-root STAGING     # shows what is now stale
+```
+
+`params history` lists all changes; `params diff HASH1 HASH2` compares two parameter sets.
+
+## 6. Exporting results
+
+```
+python -m Postprocessing.run_evaluation.cli table --store DB --out results.csv     # or results.xlsx
+```
+
+Rows computed with an older definition or parameter set are left out of the export (and counted).
+
+## 7. Troubleshooting
+
+| Message | Meaning and action |
+|---|---|
+| `database is locked by {...}` | Another command is writing. Wait for it. If the message says the lock looks stale (the process no longer exists, e.g. after a crash), rerun with `--break-stale-lock`. |
+| `UNSTABLE` in the validation summary | The ISR/ionosonde NmF2 ratio scatters by more than 0.1 dex within a campaign; comparisons against the calibrated ISR carry a warning. Report it to the analyst. |
+| `validation data do not match the database's validation list` | A validation file was changed or moved since it was imported. Re-import `validation.yaml` with a reason. |
+| `status=error` rows in `report` | The error text is in the `error` column (`table` or the Parquet files). Fix the cause, then `extract --retry-failed`. |
+| `warning: ... file times look reset by the copy` | The run was staged without keeping file times; the code version (H1) cannot be dated. Re-stage with `rsync -a` (or `cp -p`). |
+| `verify-postproc` reports `checksum differs` / `missing` | A postproc file was changed or deleted after it was written. Re-run `extract --force --extractors reductions` for that run. |
+| `status=unavailable` | A required input does not exist for that hour (e.g. no saved ensembles). Not retried; it is a coverage limit of that run. |
+| `warning: ... staged run(s) not in the registry` | Those runs are processed with configuration parsed from the folder name. Add them to the registry. |
