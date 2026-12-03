@@ -279,7 +279,7 @@ ISR_FILES = {
 # have no ionosonde file for it; a missing/unset file is skipped with a
 # printed warning, never required.
 TRO_IONOSONDE_FILE = ("/home/pyxis/Test/2026-10-13_ionosphere_tomography/ionosonde/" + 
-    "TROIonosonde_Ne_May1821_2025.nc") # === Edit here === e.g. ISR_DIR / "TROIONO....nc"
+    "TROIonosonde_Ne_Oct1417_2025.nc") # === Edit here === e.g. ISR_DIR / "TROIONO....nc"
 SVL_IONOSONDE_FILE = None  # === Edit here ===
 MIL_IONOSONDE_FILE = ("/home/pyxis/Test/2026-10-13_ionosphere_tomography/ionosonde/" +
     "MILIonosonde_Ne_Aug2530_2025.nc") # === Edit here === e.g. ISR_DIR / "MILIONO_Aug2530_2025.nc"

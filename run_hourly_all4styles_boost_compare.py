@@ -149,8 +149,10 @@ DEFAULT_STYLES = [
     #"PCA_1D",
     #"PCA_1D_10ex",
     #"PCA_1D_10ex_ISR",
-    "PCA_3D_pow",
-    "PCA_1D_pow",
+    #"PCA_3D_pow",
+    #"PCA_1D_pow",
+    "SPLINE_pow1p1",
+    "SPLINE_pow_2",
     
 ]  # === Edit here ===
 
