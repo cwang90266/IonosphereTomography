@@ -192,7 +192,7 @@ def test_coverage_extractor(hour):
 # ---- H9 --------------------------------------------------------------------------------------------
 def test_spectrum_known_singular_values():
     rng = np.random.default_rng(0)
-    s_true = np.array([50.0, 12.0, 5.0, 0.5])
+    s_true = np.array([50.0, 12.0, 6.0, 0.5])                        # none exactly on a threshold
     U, _ = np.linalg.qr(rng.standard_normal((6, 4)))
     W, _ = np.linalg.qr(rng.standard_normal((9, 4)))
     H = sp.csr_matrix(U @ np.diag(s_true) @ W.T)

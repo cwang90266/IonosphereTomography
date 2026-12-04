@@ -231,6 +231,20 @@ def prior_log_samples_at(edps: np.ndarray, weights: dict[int, float]) -> np.ndar
 
 
 # ---- observation operator --------------------------------------------------------------------------
+_ORIGINAL_FIND = None
+
+
+def _original_find():
+    """EDPSamples' own find_containing_triangles, captured before build_operator substitutes the fast one."""
+    global _ORIGINAL_FIND
+    if _ORIGINAL_FIND is None:
+        import EDPSamples.edp_samples as E
+        if E.find_containing_triangles is fast_find_containing_triangles:
+            raise RuntimeError("original find_containing_triangles not captured")
+        _ORIGINAL_FIND = E.find_containing_triangles
+    return _ORIGINAL_FIND
+
+
 def fast_find_containing_triangles(query_latlon, geolocation, mesh, degrees: bool = True, k: int = 8,
                                    max_k: int | None = None, eps: float = 1e-10, return_bary: bool = False,
                                    block: int = 20000):
@@ -238,12 +252,13 @@ def fast_find_containing_triangles(query_latlon, geolocation, mesh, degrees: boo
     mesh.
 
     The original tests the k nearest triangles (by centroid) in order of distance and doubles k until the
-    point is resolved or every triangle has been tried; its answer is therefore the containing triangle with
-    the nearest centroid, or -1. Points outside the mesh cost a full escalation each. Here the first pass
-    (k nearest) is the same; the points still unresolved are tested against all triangles at once, and the
-    containing triangle with the nearest centroid is chosen. Same coordinates (the first column read as
-    latitude), same containment test (eps) and the same barycentric weights. Results differ only for exact
-    ties in centroid distance.
+    point is resolved or every triangle has been tried. Points outside the mesh cost a full escalation each.
+    Here the first pass (k nearest) is the original's first round, with the same arithmetic. The points still
+    unresolved are screened against all triangles at once with a matrix product and a containment tolerance
+    widened by 1e-12 of the operands' magnitude, far more than any rounding difference between the matrix
+    product and the original's per-row sums, so the screen never misses a triangle the original would find.
+    Points the screen rules out (outside the mesh: the expensive case) get -1; the few others are passed to
+    the original function. The result is therefore identical to the original's, whatever the BLAS library.
     """
     from scipy.spatial import cKDTree
     from EDPSamples.edp_samples import _geodetic_to_ecef
@@ -277,14 +292,20 @@ def fast_find_containing_triangles(query_latlon, geolocation, mesh, degrees: boo
     # pass 2: unresolved points against all triangles (only when the original would widen to all of them)
     rest = np.where(tri_idx == -1)[0]
     if rest.size and max_k >= n_tri and kk < n_tri:
+        a_or = np.abs(orient)
+        scale = [1e-12 * np.linalg.norm(X, axis=1) * a_or for X in (AB, BC, CA)]
+        maybe = []
         for a0 in range(0, rest.size, block):
             idx = rest[a0:a0 + block]
             p = Q[idx]
-            ins = (((p @ AB.T) * orient >= -eps) & ((p @ BC.T) * orient >= -eps) & ((p @ CA.T) * orient >= -eps))
-            score = np.where(ins, p @ cen.T, -np.inf)          # nearest centroid = largest p.c
-            best = np.argmax(score, axis=1)
-            ok = np.isfinite(score[np.arange(idx.size), best])
-            tri_idx[idx[ok]] = best[ok]
+            pn = np.linalg.norm(p, axis=1)[:, None]
+            ins = np.ones((idx.size, n_tri), dtype=bool)
+            for X, sc in zip((AB, BC, CA), scale):
+                ins &= (p @ X.T) * orient >= -eps - pn * sc[None, :]
+            maybe.append(idx[ins.any(axis=1)])
+        maybe = np.concatenate(maybe)
+        if maybe.size:                                          # possibly inside: the original decides
+            tri_idx[maybe] = _original_find()(q[maybe], g, mesh, degrees=True, k=k, max_k=max_k, eps=eps)
     elif rest.size and kk < max_k:
         raise NotImplementedError("fast_find_containing_triangles: max_k < number of triangles")
     if not return_bary:
@@ -311,6 +332,7 @@ def build_operator(grid: Grid, gnss: np.ndarray, rec: np.ndarray, num_segments: 
     import scipy.sparse as sp
     import EDPSamples.edp_samples as E
     blocks = []
+    _original_find()                                   # capture the original before substituting the fast one
     orig_tqdm, orig_find = E.tqdm, E.find_containing_triangles
     E.tqdm = lambda it, *a, **k: it                    # no progress bars in the extraction log
     E.find_containing_triangles = fast_find_containing_triangles
@@ -331,7 +353,7 @@ def solar(t: pd.Timestamp, lat: float, lon: float) -> tuple[float, float]:
     """(local solar time in hours, solar zenith angle in degrees) at UTC time t (NOAA approximation,
     accurate to about 0.1 degree / 1 minute)."""
     t = pd.Timestamp(t)
-    doy = t.dayofyear
+    doy = t.day_of_year
     hour = t.hour + t.minute / 60 + t.second / 3600
     g = 2 * np.pi / 365 * (doy - 1 + (hour - 12) / 24)
     eqt = 229.18 * (0.000075 + 0.001868 * np.cos(g) - 0.032077 * np.sin(g) - 0.014615 * np.cos(2 * g)
