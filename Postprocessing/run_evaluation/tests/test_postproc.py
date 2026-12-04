@@ -142,8 +142,9 @@ def test_ray_batches():
     r = _R()
     r.gnss = np.zeros((6, 3))
     r.obs = np.array([0, 0, 1, 1, 2, 2])
-    r.profiles = pd.DataFrame(dict(date_epoch_s=pd.to_datetime(["2025-01-01 13:05", "2025-01-01 13:25",
-                                                                 "2025-01-01 13:50"]).astype("int64") // 10**9))
+    epoch = (pd.to_datetime(["2025-01-01 13:05", "2025-01-01 13:25", "2025-01-01 13:50"])
+             - pd.Timestamp("1970-01-01")) // pd.Timedelta(seconds=1)   # unit-independent (pandas 3: not ns)
+    r.profiles = pd.DataFrame(dict(date_epoch_s=np.asarray(epoch, dtype=np.int64)))
     metas = [dict(batch_start_time="2025-01-01 13:00", batch_end_time="2025-01-01 13:30"),
              dict(batch_start_time="2025-01-01 13:30:01", batch_end_time="2025-01-01 14:00")]
     assert R.ray_batches(r, metas).tolist() == [0, 0, 0, 0, 1, 1]
