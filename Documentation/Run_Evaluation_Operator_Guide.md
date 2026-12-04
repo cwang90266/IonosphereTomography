@@ -28,11 +28,15 @@ Check: `python -m pytest Postprocessing/run_evaluation/tests -q` should end with
 
 ```
 python -m Postprocessing.run_evaluation.cli init --store DB
+cp Postprocessing/run_evaluation/config/validation_template.yaml validation.yaml   # then edit the paths
 python -m Postprocessing.run_evaluation.cli validation import validation.yaml --reason "initial list" --store DB
-python -m Postprocessing.run_evaluation.cli registry import run_registry_MIL_Aug2025.yaml --reason "initial registry" --store DB
+python -m Postprocessing.run_evaluation.cli registry import Postprocessing/run_evaluation/registry/MIL_2025-08.yaml --reason "initial registry" --store DB
 ```
 
-`validation.yaml` lists the ISR and ionosonde files with their paths on the server:
+`validation.yaml` is **written by the operator** (it is not in the repository, because the paths depend on the
+machine): copy the template `Postprocessing/run_evaluation/config/validation_template.yaml`, replace each
+`/path/on/server/...` with the file's real path, and delete the stations whose files you do not have. Keep the
+edited copy (for example next to the database) for later re-imports. It lists the ISR and ionosonde files:
 
 ```
 stations:

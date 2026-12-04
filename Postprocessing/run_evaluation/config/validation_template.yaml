@@ -1,0 +1,18 @@
+# Validation list template (Run_Evaluation_Operator_Guide.md, Section 2).
+# Copy this file, replace every /path/on/server/... with the file's real path on the machine running the tool,
+# remove the stations you do not have, then:
+#   python -m Postprocessing.run_evaluation.cli validation import <your copy> --reason "initial list" --store DB
+#
+#   id               unique name of the entry
+#   type             isr | ionosonde
+#   code             site code; pairs an ISR with the ionosondes of the same site (MIL, TRO)
+#   path             absolute path of the NetCDF file (must exist; its content hash is recorded)
+#   isr_calibration  ok (default) | suspect: compare with the ionosonde-calibrated ISR profile
+# For ionosondes list the profile files (*Ionosonde_Ne_*.nc), not the peak-only files (MILIONO_*.nc).
+# Several ionosonde files (campaigns) per site are fine; each is its own calibration period.
+stations:
+  - {id: MIL_ISR,      type: isr,       code: MIL, path: /path/on/server/MILISR2025_nonan.nc, isr_calibration: suspect}
+  - {id: MIL_IONO,     type: ionosonde, code: MIL, path: /path/on/server/MILIonosonde_Ne_Aug2530_2025.nc}
+  - {id: TRO_ISR,      type: isr,       code: TRO, path: /path/on/server/TROISR2025_nonan.nc}
+  - {id: TRO_IONO_MAY, type: ionosonde, code: TRO, path: /path/on/server/TROIonosonde_Ne_May1821_2025.nc}
+  - {id: TRO_IONO_OCT, type: ionosonde, code: TRO, path: /path/on/server/TROIonosonde_Ne_Oct1417_2025.nc}

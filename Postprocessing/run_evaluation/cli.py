@@ -131,6 +131,10 @@ def cmd_registry(a):
         return
     if not a.reason:
         sys.exit("registry import needs --reason")
+    missing = [f for f in a.files if not Path(f).is_file()]
+    if missing or not a.files:
+        sys.exit(f"registry file(s) not found: {', '.join(missing) or '(none given)'}. The registries kept in the "
+                 "repository are in Postprocessing/run_evaluation/registry/ (e.g. MIL_2025-08.yaml).")
     reg = load_registry_files(a.files)
     with db.lock("registry import", a.break_stale_lock):
         h, changed = db.config.put("registry", reg, a.reason, db.session_id)
@@ -157,7 +161,13 @@ def cmd_validation(a):
         return
     if not a.reason:
         sys.exit("validation import needs --reason")
-    doc = with_hashes(load_validation_file(a.files[0]))
+    if len(a.files) != 1:
+        sys.exit("validation import needs one validation list (.yaml); template: "
+                 "Postprocessing/run_evaluation/config/validation_template.yaml")
+    try:
+        doc = with_hashes(load_validation_file(a.files[0]))
+    except (ValueError, FileNotFoundError) as exc:
+        sys.exit(str(exc))
     with db.lock("validation import", a.break_stale_lock):
         h, changed = db.config.put("validation", doc, a.reason, db.session_id)
     print(f"validation list {h}: {len(doc['stations'])} stations" + ("" if changed else " (unchanged)"))

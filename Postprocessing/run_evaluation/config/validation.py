@@ -47,7 +47,14 @@ def file_hash(path: str | Path, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
+TEMPLATE = Path(__file__).with_name("validation_template.yaml")
+
+
 def load_validation_file(path: str | Path) -> dict:
+    if not Path(path).is_file():
+        raise ValueError(f"validation list {path} not found. It is written by the operator: copy {TEMPLATE} and "
+                         f"set the paths of the ISR and ionosonde files on this machine "
+                         f"(Run_Evaluation_Operator_Guide.md, Section 2).")
     with open(path) as f:
         doc = yaml.safe_load(f) or {}
     stations = doc.get("stations")
@@ -75,6 +82,9 @@ def load_validation_file(path: str | Path) -> dict:
 
 
 def with_hashes(doc: dict) -> dict:
+    missing = [f"  {s['id']}: {s['path']}" for s in doc["stations"] if not Path(s["path"]).is_file()]
+    if missing:
+        raise ValueError("validation file(s) not found (fix the paths in the validation list):\n" + "\n".join(missing))
     out = {k: v for k, v in doc.items() if k != "stations"}
     out["stations"] = [dict(s, content_hash=file_hash(s["path"])) for s in doc["stations"]]
     return out
