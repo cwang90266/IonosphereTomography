@@ -29,6 +29,10 @@ wget = "*"
 global-land-mask = "*"
 iri2020 = {editable = true, path = "./iri2020_new"}
 pyarrow = "*"
+pyyaml = "*"
+openpyxl = "*"
+duckdb = "*"
+pytest = "*"
 
 [dev-packages]
 
