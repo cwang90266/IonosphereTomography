@@ -30,8 +30,11 @@ Check: `python -m pytest Postprocessing/run_evaluation/tests -q` should end with
 python -m Postprocessing.run_evaluation.cli init --store DB
 cp Postprocessing/run_evaluation/config/validation_template.yaml validation.yaml   # then edit the paths
 python -m Postprocessing.run_evaluation.cli validation import validation.yaml --reason "initial list" --store DB
-python -m Postprocessing.run_evaluation.cli registry import Postprocessing/run_evaluation/registry/MIL_2025-08.yaml --reason "initial registry" --store DB
+python -m Postprocessing.run_evaluation.cli registry import Postprocessing/run_evaluation/registry/*.yaml --reason "initial registry" --store DB
 ```
+
+The registry is one YAML file per campaign in `Postprocessing/run_evaluation/registry/` (`MIL_2025-08.yaml`,
+`TRO_2025.yaml`, ...). Always import **all** of them together: an import replaces the whole registry.
 
 `validation.yaml` is **written by the operator** (it is not in the repository, because the paths depend on the
 machine): copy the template `Postprocessing/run_evaluation/config/validation_template.yaml`, replace each
