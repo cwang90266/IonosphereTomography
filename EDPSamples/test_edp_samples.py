@@ -807,6 +807,107 @@ class TestLineOfSightTEC:
         assert tec_via_H[0] == pytest.approx(tec_direct[0], rel=0.01)
 
 
+class TestObservationOperatorSparse(TestLineOfSightTEC):
+    """get_observation_operator_sparse (refactoring plan Phase 5,
+    2026-12-09): numerical equivalence with the dense
+    get_observation_operator across every code path (n_geo==1 spherical
+    symmetry, inside-mesh barycentric, outside-mesh nearest-neighbor
+    fallback), plus GenericObservationOperator.forward* working
+    transparently with either. Inherits TestLineOfSightTEC's fixtures
+    (ALTITUDE/N0/_radial_ray/_make_point/_make_rectangle) -- not its
+    tests, just its setup, to exercise the sparse method against the
+    exact same geometry already validated against the analytic oracle."""
+
+    def test_matches_dense_exactly_for_point_geometry(self):
+        ds = self._make_point()
+        podTc2 = self._radial_ray(0.0, 0.0)
+        H_dense = ds.get_observation_operator(podTc2, num_segments=self.NUM_SEGMENTS)
+        H_sparse = ds.get_observation_operator_sparse(podTc2, num_segments=self.NUM_SEGMENTS)
+        np.testing.assert_allclose(H_sparse.toarray(), H_dense, rtol=1e-6, atol=0.0)
+
+    def test_matches_dense_exactly_for_inside_mesh_ray(self):
+        ds = self._make_rectangle()
+        podTc2 = self._radial_ray(3.0, 2.0)   # interior to a triangle, see TestLineOfSightTEC
+        H_dense = ds.get_observation_operator(podTc2, num_segments=self.NUM_SEGMENTS)
+        H_sparse = ds.get_observation_operator_sparse(podTc2, num_segments=self.NUM_SEGMENTS)
+        np.testing.assert_allclose(H_sparse.toarray(), H_dense, rtol=1e-6, atol=0.0)
+        assert H_sparse.nnz > 0
+
+    def test_matches_dense_exactly_including_outside_mesh_fallback(self):
+        """A second ray's GNSS/LEO placed just outside the mesh's lat
+        range (but within max_extrap_m=1000km of it) forces some of its
+        segments through the nearest-vertex fallback branch (both
+        methods) -- multi-ray call, so this also checks that per-ray row
+        assignment (the `i` index) lines up."""
+        ds = self._make_rectangle()
+        inside = self._radial_ray(3.0, 2.0)
+        outside = self._radial_ray(15.0, 2.0)   # ~555km north of [0,10]x[-10,10], within the fallback cap
+        podTc2 = {
+            "rec_ecef_km": np.concatenate([inside["rec_ecef_km"], outside["rec_ecef_km"]], axis=1),
+            "gnss_ecef_km": np.concatenate([inside["gnss_ecef_km"], outside["gnss_ecef_km"]], axis=1),
+        }
+        H_dense = ds.get_observation_operator(podTc2, num_segments=self.NUM_SEGMENTS)
+        H_sparse = ds.get_observation_operator_sparse(podTc2, num_segments=self.NUM_SEGMENTS)
+        assert H_dense.shape == (2, ds.edps.shape[0] * ds.edps.shape[1])
+        np.testing.assert_allclose(H_sparse.toarray(), H_dense, rtol=1e-6, atol=0.0)
+        # both rays should have real nonzero weight somewhere
+        assert np.all(np.asarray(H_sparse.sum(axis=1)).ravel() > 0)
+
+    def test_sparsity_is_real_not_just_small(self):
+        """At a realistic grid size, H should be overwhelmingly zero --
+        confirms this is actually exploiting sparsity, not just
+        reproducing a dense array via a sparse container."""
+        sp = _make_sampling_parameters(1)
+        geo, _ = EDPSamples.genRectangularArea(-20, 20, 2, -20, 20, 2)   # 441 vertices (2deg spacing)
+        n_geo = geo.shape[0]
+        edps = np.full((len(self.ALTITUDE), n_geo, 1), self.N0)
+        ds = EDPSamples(DateTime="2026-01-01", geo_type="Rectangle",
+                         altitude=self.ALTITUDE, sampling_parameters=sp,
+                         minLon=-20, maxLon=20, dLon=2, minLat=-20, maxLat=20, dLat=2,
+                         edps=edps, feature_edps=np.zeros((len(EDPSamples.FEATURE_LABEL), n_geo, 1)))
+        podTc2 = self._radial_ray(3.0, 2.0)
+        H_sparse = ds.get_observation_operator_sparse(podTc2, num_segments=self.NUM_SEGMENTS)
+        density = H_sparse.nnz / (H_sparse.shape[0] * H_sparse.shape[1])
+        assert density < 0.05
+
+    def test_forward_operator_forward_single_matches_dense_and_sparse(self):
+        """GenericObservationOperator.forward* is documented to work
+        transparently with either a dense or sparse H_grid -- verify
+        that promise directly, through the real operator class, not
+        just H @ vector by hand."""
+        from Ensemble_Kalman_Engine.observation_operator import GenericObservationOperator
+
+        ds = self._make_rectangle()
+        podTc2 = self._radial_ray(3.0, 2.0)
+        H_dense = ds.get_observation_operator(podTc2, num_segments=self.NUM_SEGMENTS)
+        H_sparse = ds.get_observation_operator_sparse(podTc2, num_segments=self.NUM_SEGMENTS)
+
+        n_height, n_geo, _ = ds.edps.shape
+
+        class _IdentityParam:
+            needs_altitude = False
+
+            def get_density(self, param_vec, alt=None):
+                return param_vec
+
+        op_dense = GenericObservationOperator(
+            parameterization=_IdentityParam(), H_grid=H_dense,
+            param_shape=(n_height, n_geo), n_height=n_height, n_geo=n_geo,
+        )
+        op_sparse = GenericObservationOperator(
+            parameterization=_IdentityParam(), H_grid=H_sparse,
+            param_shape=(n_height, n_geo), n_height=n_height, n_geo=n_geo,
+        )
+
+        x = ds.edps[:, :, 0].reshape(-1)
+        np.testing.assert_allclose(op_sparse.forward_single(x), op_dense.forward_single(x), rtol=1e-6)
+
+        X_ensemble = np.tile(x[:, None], (1, 4)) * np.array([1.0, 1.1, 0.9, 1.05])
+        np.testing.assert_allclose(
+            op_sparse.forward_ensemble(X_ensemble), op_dense.forward_ensemble(X_ensemble), rtol=1e-6,
+        )
+
+
 # ===========================================================================
 # subset_region / subset_union_triangles
 # ===========================================================================

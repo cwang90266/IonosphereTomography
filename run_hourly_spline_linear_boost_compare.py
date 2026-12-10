@@ -561,7 +561,11 @@ def save_canonical_hour_edp(
     # Directly refresh this label/hour's canonical cache with the exact
     # unboosted base ensemble used by this run. Reusing the same run label
     # after changing setup therefore cannot leave a stale cache behind.
-    edp_samples.saveNetCDF(str(path))
+    # Compressed (2026-12-09 refactoring plan Phase 1) -- this file alone
+    # is ~250GB uncompressed at a 3,000km ROI.
+    edp_samples.saveNetCDF(
+        str(path), encoding={edp_samples.VAR_EDPS: {"zlib": True, "complevel": 4}},
+    )
 
     return path
 
@@ -887,11 +891,19 @@ class _NoArtifactRunContext:
                         taper_floor=cfg.diagonal_boost_taper_floor,
                     )
 
-                if output_mode == "all" and cfg.edp_samples_output_path is not None:
+                should_save = (
+                    output_mode == "all"
+                    and cfg.edp_samples_output_path is not None
+                    and (not amplitude or cfg.save_boosted_edp_samples)
+                )
+                if should_save:
                     Path(cfg.edp_samples_output_path).parent.mkdir(
                         parents=True, exist_ok=True
                     )
-                    edp.saveNetCDF(cfg.edp_samples_output_path)
+                    edp.saveNetCDF(
+                        cfg.edp_samples_output_path,
+                        encoding={edp.VAR_EDPS: {"zlib": True, "complevel": 4}},
+                    )
                 return edp
 
             if output_mode == "minimal":
@@ -1009,9 +1021,17 @@ def make_run_cfg(
             else None
         ),
         # The hourly wrapper saves one canonical base EDP itself at
-        # <run label>/<hour>/edp_samples.nc, so package_run does not need
-        # to emit another condition-specific EDP file.
-        edp_samples_output_path=None,
+        # <run label>/<hour>/edp_samples.nc, so the no_boost condition does
+        # not need to emit another condition-specific EDP file (2026-12-09
+        # refactoring plan Phase 1). The boosted condition's ensemble IS
+        # genuinely different data (a random perturbation, not a transform
+        # of the unboosted base) -- save it too, gated by
+        # CycleConfig.save_boosted_edp_samples (default True).
+        edp_samples_output_path=(
+            str(Path(output_dir) / f"{label}_edp_samples.nc")
+            if condition["name"] == "boosted"
+            else None
+        ),
         styles=list(styles),
         hyper_params_by_style=hyper_params_by_style,
         isr_pca_basis_path=(

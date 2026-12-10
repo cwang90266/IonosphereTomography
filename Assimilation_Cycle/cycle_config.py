@@ -18,6 +18,10 @@ in the plan doc named this choice explicitly.
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import json
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -26,6 +30,104 @@ import numpy as np
 
 ObsSource = Literal["RO", "IGS", "both"]
 _EARTH_RADIUS_KM = 6371.0
+
+
+def git_provenance() -> dict:
+    """``git_commit`` (full SHA)/``git_branch``/``git_dirty``/
+    ``git_diff_hash`` for the repo containing this file -- an unambiguous
+    code-version reference for a run's saved config record (per
+    ``Documentation/Run_Evaluation_Database_Plan.md`` Section 12), not a
+    ``CycleConfig`` field itself (it isn't something a caller configures,
+    just metadata captured at run time -- see ``CycleConfig.to_json``'s
+    ``extra`` argument and ``package_run.py``).
+
+    ``git_dirty`` is True whenever `git status --porcelain` reports
+    anything at all (modified, staged, *or* untracked files) -- a
+    conservative definition, since an untracked new module could still
+    affect behavior. ``git_diff_hash`` is a sha256 of `git diff HEAD`'s
+    output (staged + unstaged changes to tracked files), set only when
+    dirty; it stays ``None`` if the only dirtiness is untracked files,
+    since `git diff` doesn't see those -- a best-effort fingerprint, not
+    a full content hash of the working tree.
+
+    Best-effort throughout: if git itself is unavailable or this isn't a
+    git checkout, every field is ``None`` rather than raising -- a run
+    should never fail just because provenance couldn't be captured."""
+    repo_root = Path(__file__).resolve().parent.parent
+
+    def _git(*args: str) -> str | None:
+        try:
+            result = subprocess.run(
+                ["git", *args], cwd=repo_root, capture_output=True, text=True, timeout=10,
+            )
+        except Exception:
+            return None
+        return result.stdout.strip() if result.returncode == 0 else None
+
+    commit = _git("rev-parse", "HEAD")
+    branch = _git("rev-parse", "--abbrev-ref", "HEAD")
+    status = _git("status", "--porcelain")
+    dirty = bool(status) if status is not None else None
+
+    diff_hash = None
+    if dirty:
+        diff = _git("diff", "HEAD")
+        if diff:
+            diff_hash = hashlib.sha256(diff.encode("utf-8")).hexdigest()
+
+    return {
+        "git_commit": commit,
+        "git_branch": branch,
+        "git_dirty": dirty,
+        "git_diff_hash": diff_hash,
+    }
+
+
+def _json_safe(value):
+    """Recursively convert a ``CycleConfig`` field value into something
+    ``json.dump`` can serialize on its own (``Path`` -> ``str``,
+    ``np.ndarray`` -> ``list``), leaving every other value untouched."""
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def _validate_altitude_profile(value, name: str) -> float | np.ndarray:
+    """Validate a ``CycleConfig`` field that may be given as either a flat
+    scalar (unchanged behavior) or a per-altitude-level 1-D array
+    (2026-12-09 generalization of ``obs_sigma``/
+    ``diagonal_boost_vertical_scale_km``/
+    ``diagonal_boost_horizontal_scale_km`` from flat scalars to
+    altitude-dependent profiles).
+
+    Deliberately does *not* force-broadcast a scalar into a full array,
+    and does *not* check an array's length against ``altitude_grid``:
+    the grid that actually matters at the point of use isn't always
+    ``altitude_grid`` (precomputed-file mode can load an ``EDPSamples``
+    file whose native altitude array has a different length -- an
+    existing mismatch this codebase already tolerates, see
+    ``ensemble_init.py``). Every consumer of these three fields
+    (``diagonal_boost.py``'s smoothing-matrix builder,
+    ``observation_stream.py``'s per-ray sigma resolution) already
+    broadcasts a scalar against whichever altitude array it actually has
+    in hand, so a scalar config value needs no eager conversion here --
+    only validation that whatever was given is physically sane."""
+    arr = np.asarray(value, dtype=float)
+    if arr.ndim == 0:
+        if arr <= 0:
+            raise ValueError(f"{name} must be > 0")
+        return float(arr)
+    if arr.ndim != 1:
+        raise ValueError(f"{name} must be a scalar or a 1-D array")
+    if np.any(arr <= 0):
+        raise ValueError(f"{name} must be > 0 everywhere")
+    return arr
 
 
 def default_altitude_grid() -> np.ndarray:
@@ -215,12 +317,20 @@ class CycleConfig:
     `tangent_alt_km` below this are dropped before batching; an RO entry
     with no rays left is dropped entirely. IGS entries are unaffected.
     `None` (default) disables the filter."""
-    obs_sigma: float = 1.0
+    obs_sigma: float | list[float] | np.ndarray = 1.0
     """Observation-error standard deviation (TECU), observations assumed
-    independent (Section 8, decision 2). Used as-is for every observation
-    when `receiver_sigma_table_path` is unset; when it is set, this is the
-    fallback used for IGS (no tangent-point concept) and for any RO ray
-    whose receiver or tangent altitude the table doesn't cover."""
+    independent (Section 8, decision 2). A scalar (unchanged behavior --
+    the same value for every observation) or a 1-D array with one value
+    per `altitude_grid` level, defining sigma as a function of each
+    ray's tangent altitude on the model's own altitude grid (RO rays:
+    `np.interp`'d from their `tangent_alt_km`; IGS rays, and any RO ray
+    with no tangent altitude, fall back to the profile's mean -- there is
+    no tangent-point concept for those). See
+    `observation_stream._resolve_obs_sigma_profile`.
+    Used as-is for every observation when `receiver_sigma_table_path` is
+    unset; when it is set, this (or its altitude-resolved value) is the
+    fallback used for IGS and for any RO ray whose receiver or tangent
+    altitude the table doesn't cover."""
     receiver_sigma_table_path: str | Path | None = None
     """Optional CSV table of per-receiver, per-tangent-altitude-bin TEC
     sigma (TECU), for RO receivers (e.g. YM08) known to carry different
@@ -257,6 +367,31 @@ class CycleConfig:
     iri_sample_inputs_output_path: str | Path | None = None
     edp_samples_output_path: str | Path | None = None
     parameterized_edp_samples_output_path: str | Path | None = None
+
+    # --- Cross-run EDP ensemble cache (refactoring plan Phase 4, opt-in) ---
+    reuse_cached_edp_samples: bool = False
+    """Opt in to `edp_cache.py`'s cross-run cache: before a fresh
+    IRI2020 build, check `edp_cache_dir`'s registry for an *unboosted*
+    base ensemble already built with the exact same geometry/time/
+    sampling (`edp_cache.cache_key`); on a hit, load it instead of
+    rebuilding. After a fresh build that gets saved (`edp_samples_output_path`
+    set), register it for later runs to reuse. `False` (default): no
+    behavior change -- this project's ensemble draw is unseeded by
+    default, so reuse changes "fresh random draw every run" into "fixed
+    draw shared across a trade study," a conscious choice, not
+    something to opt into silently. Has no effect when `edp_samples_path`
+    is already set (precomputed-file mode takes priority) or when
+    `edp_cache_dir` is unset."""
+    edp_cache_dir: str | Path | None = None
+    """Where `edp_cache.py`'s registry (and the ensembles it tracks)
+    live -- deliberately **outside** any run's own `output_dir`, so it
+    survives that run folder being archived off and cleared from local
+    disk per this project's staging workflow (`Documentation/
+    Run_Evaluation_Database_Plan.md`). `None` (default): caching
+    disabled regardless of `reuse_cached_edp_samples`. Every lookup
+    verifies the registered file still physically exists before trusting
+    it -- an entry whose target was already archived off is treated as
+    a cache miss and pruned, not a dangling-path error."""
 
     # --- Intermediate ensemble persistence (Section 4.10) ---
     save_intermediate_ensembles: bool = False
@@ -325,15 +460,23 @@ class CycleConfig:
     order-of-magnitude discontinuity in the space they actually fit,
     which caused catastrophic/non-convergent real-data results. Has no
     effect when `diagonal_boost_amplitude` is unset."""
-    diagonal_boost_vertical_scale_km: float = 30.0
+    diagonal_boost_vertical_scale_km: float | list[float] | np.ndarray = 30.0
     """Gaussian smoothing length (km) applied to the raw noise field along
     the altitude coordinate before it's added -- only used when
-    ``diagonal_boost_amplitude`` is set."""
-    diagonal_boost_horizontal_scale_km: float = 500.0
+    ``diagonal_boost_amplitude`` is set. A scalar (uniform at every
+    altitude, unchanged behavior) or a 1-D array with one value per
+    altitude level of the ensemble actually being boosted (its own
+    ``EDPSamples.altitude``, not necessarily ``CycleConfig.altitude_grid``
+    -- see ``diagonal_boost.py``'s ``_gaussian_smoothing_matrix``, which
+    broadcasts either shape against whatever altitude array it's given at
+    call time)."""
+    diagonal_boost_horizontal_scale_km: float | list[float] | np.ndarray = 500.0
     """Gaussian smoothing length (km, great-circle) applied to the raw
     noise field over the horizontal point cloud before it's added -- only
     used when ``diagonal_boost_amplitude`` is set. Works directly on the
     unstructured/mesh-based horizontal grid (no regular-grid assumption).
+    Scalar or per-altitude-level array, same convention as
+    ``diagonal_boost_vertical_scale_km``.
 
     **Changed from 200 to 500 (2026-10-07/08), a real reversal finding**:
     a full-scale real-data run (ISR_Integration_Plan.md's evaluation,
@@ -361,6 +504,24 @@ class CycleConfig:
     production run, but any *comparison* across boost settings needs this
     set and held fixed, the same standing lesson as
     ``AnalysisConfig.rng`` elsewhere in this project."""
+    save_boosted_edp_samples: bool = True
+    """Whether `ensemble_init.load_or_build_edp_samples` writes the
+    *boosted* ensemble to `edp_samples_output_path` (refactoring plan
+    Phase 1, 2026-12-09). `True` (default): save it, same behavior as
+    before this field existed. The boosted ensemble is a genuinely
+    different random draw from the unboosted base (not a deterministic
+    transform of it), and the diagonal-boosting scheme itself is still
+    being actively generalized (altitude-dependent smoothing scales) --
+    both make reconstruction fidelity too uncertain, for now, to default
+    to skipping the save. Set `False` once `diagonal_boost.py`'s
+    `reconstruct_boosted_edp_samples(base_path, cfg)` has been validated
+    end to end against real saved files for your actual settings, to
+    save disk (the boosted ensemble is exactly as large as the unboosted
+    base, so this halves storage for a boosted condition). Has no effect
+    when `diagonal_boost_amplitude` is unset -- there's nothing boosted
+    to (not) save, and the *unboosted* ensemble is always saved to
+    `edp_samples_output_path` when that path is set, unaffected by this
+    field."""
     diagonal_boost_taper_start_km: float = 400.0
     diagonal_boost_taper_end_km: float = 700.0
     diagonal_boost_taper_floor: float = 0.1
@@ -409,8 +570,22 @@ class CycleConfig:
     window (one batch's hour for the per-batch plots, the whole cycle's
     window for the cycle-wide range plot). ``None`` (default): no
     ionosonde overlay. Paired with the *primary* ``isr_file_path``
-    station only -- not with ``additional_isr_file_paths`` entries, which
-    have no per-tag ionosonde counterpart yet."""
+    station only -- additional stations are paired via
+    ``additional_ionosonde_file_paths`` below (2026-12-09, refactoring
+    plan Phase 2)."""
+    additional_ionosonde_file_paths: dict[str, str | Path] = field(default_factory=dict)
+    """Optional additional ionosonde files, keyed by the *same* tag used
+    in ``additional_isr_file_paths`` -- parity with how multi-station ISR
+    already works (2026-12-09, refactoring plan Phase 2: "the use of
+    independent validation data is ISR-centric for historic reasons... it
+    would be better to place [ionosonde and multiple ISR stations] at the
+    same level"). A tag present here but not in ``additional_isr_file_paths``
+    has no ISR comparison to overlay onto and is never read -- ionosonde
+    is an overlay on an ISR station's own plots, not a standalone
+    comparison (same relationship as ``ionosonde_file_path`` to
+    ``isr_file_path``). Same two schemas as ``ionosonde_file_path`` (see
+    there). An empty dict (default) means no additional ionosonde
+    stations -- no behavior change for existing configs."""
     additional_isr_file_paths: dict[str, str | Path] = field(default_factory=dict)
     """Optional additional ISR validation files, keyed by a short output tag.
 
@@ -451,6 +626,43 @@ class CycleConfig:
     over the cycle's window; a value in ``(0, 50)`` shades the
     ``[p, 100-p]`` percentile band instead (less sensitive to a single
     outlier scan, at the cost of no longer being a literal bound)."""
+    save_batch_reductions: bool = False
+    """Write `{label}_{style}_reductions.nc` -- forecast/analysis
+    density mean/std/log10-std/quantiles at every configured ISR/
+    ionosonde station, plus real per-batch convergence diagnostics --
+    via `batch_reduction_fields.py` (refactoring plan Phase 3, narrowed
+    scope, 2026-12-09). `False` (default): no behavior change, nothing
+    new written. This is a new, lightweight, additive artifact (no
+    existing code reads it yet) -- opt in once you have a consumer for
+    it. **Honest scope limit**: does not cover the ROI-centre reference
+    point, grid-wide fields, impact vectors, or S13 statistics that the
+    *separate*, more comprehensive `Postprocessing/run_evaluation`
+    Tier R product computes post-hoc -- see
+    `batch_reduction_fields.py`'s module docstring for why those aren't
+    covered here yet."""
+    save_observation_operator: bool = False
+    """Persist each batch's observation operator (`H`, mapping the flat
+    EDP state to simulated ray TEC) as a sparse `.npz`
+    (`{label}_{style}_obs_operator/batchNNNN.npz`, refactoring plan
+    Phase 5, 2026-12-09) -- post-processing that needs `H` (e.g.
+    `extract_run_diagnostics.py`, which notes rebuilding it is "the slow
+    step, ~1 min" per hour) can load it directly instead. `False`
+    (default): no behavior change. Converts the operator's existing
+    dense `H_grid` to `scipy.sparse.csr_matrix` purely for compact
+    storage -- the live analysis itself is completely unaffected and
+    keeps using the dense array exactly as before; nothing here changes
+    the EnKF forward/analysis math path. See
+    `EDPSamples.get_observation_operator_sparse`'s docstring for why a
+    sparse `H` is not (yet) wired into the live analysis itself:
+    `GenericObservationOperator.linearized()`
+    (`compose_observation_jacobian`) isn't sparse-compatible, so doing
+    that would silently break every nonlinear style's analysis step --
+    correctly left as unfinished follow-on work, not attempted here.
+    Unlike the Tier R reduction product, these `.npz` files carry no
+    per-file git-commit stamp of their own (`scipy.sparse.save_npz`'s
+    format has no attribute slot for it) -- the run's single
+    `{label}_config.json` (Phase 0) already records that for every
+    artifact the run produced, so rely on that sibling file instead."""
     spline_grid_file_path: str | Path | None = None
     """Path to a cubic B-spline knot-grid file (``Spline_Basis.
     knot_optimization.save_grid_file``'s JSON output, e.g. produced by
@@ -536,16 +748,29 @@ class CycleConfig:
                 raise ValueError(
                     "additional_isr_file_paths keys must be non-empty filename-safe tags"
                 )
+        if not isinstance(self.additional_ionosonde_file_paths, dict):
+            raise ValueError("additional_ionosonde_file_paths must be a dict of tag -> path")
+        for tag in self.additional_ionosonde_file_paths:
+            tag = str(tag)
+            if not tag or any(ch in tag for ch in "/\\"):
+                raise ValueError(
+                    "additional_ionosonde_file_paths keys must be non-empty filename-safe tags"
+                )
         if self.batch_size < 1:
             raise ValueError("batch_size must be >= 1")
         if self.max_tec_per_batch is not None and self.max_tec_per_batch < 1:
             raise ValueError("max_tec_per_batch must be >= 1")
         if self.diagonal_boost_amplitude is not None and self.diagonal_boost_amplitude < 0:
             raise ValueError("diagonal_boost_amplitude must be >= 0")
-        if self.diagonal_boost_vertical_scale_km <= 0:
-            raise ValueError("diagonal_boost_vertical_scale_km must be > 0")
-        if self.diagonal_boost_horizontal_scale_km <= 0:
-            raise ValueError("diagonal_boost_horizontal_scale_km must be > 0")
+
+        self.obs_sigma = _validate_altitude_profile(self.obs_sigma, "obs_sigma")
+        self.diagonal_boost_vertical_scale_km = _validate_altitude_profile(
+            self.diagonal_boost_vertical_scale_km, "diagonal_boost_vertical_scale_km",
+        )
+        self.diagonal_boost_horizontal_scale_km = _validate_altitude_profile(
+            self.diagonal_boost_horizontal_scale_km, "diagonal_boost_horizontal_scale_km",
+        )
+
         if self.diagonal_boost_taper_end_km <= self.diagonal_boost_taper_start_km:
             raise ValueError("diagonal_boost_taper_end_km must be > diagonal_boost_taper_start_km")
         if not 0.0 <= self.diagonal_boost_taper_floor <= 1.0:
@@ -566,6 +791,50 @@ class CycleConfig:
         is 0 (the default)."""
         margin_deg = np.degrees(self.grid_margin_km / _EARTH_RADIUS_KM)
         return self.resolved_grid_radius_deg + margin_deg
+
+    def to_dict(self) -> dict:
+        """Every field, JSON-serializable as-is (``Path`` -> ``str``,
+        ``np.ndarray`` -> ``list``) -- the full, systematically-saved
+        parameter record for one run, including fields no caller
+        explicitly set (their dataclass default, same as what the run
+        actually used). See ``to_json``/``from_dict``/``from_json``."""
+        return {f.name: _json_safe(getattr(self, f.name)) for f in dataclasses.fields(self)}
+
+    def to_json(self, path: str | Path, extra: dict | None = None) -> None:
+        """Write ``to_dict()`` to ``path`` as indented JSON. ``extra``, if
+        given, is merged on top -- e.g. ``git_provenance()``'s code
+        -version fields, which aren't themselves ``CycleConfig`` fields
+        (nothing to configure, just metadata captured at run time) but
+        still belong in the same saved record. ``from_dict``/``from_json``
+        silently ignore any key that isn't a dataclass field when reading
+        such a file back, so this round-trips cleanly either way."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = self.to_dict()
+        if extra:
+            data.update(extra)
+        with open(path, "w") as fh:
+            json.dump(data, fh, indent=2)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "CycleConfig":
+        """Inverse of ``to_dict()``. ``altitude_grid`` (a list in the
+        dict) is converted back to an ``np.ndarray`` by ``__post_init__``
+        as usual; path fields stay plain ``str`` (every path field's type
+        already allows ``str | Path | None``, so no conversion back to
+        ``Path`` is needed). Keys that aren't a ``CycleConfig`` field
+        (e.g. ``to_json``'s ``extra`` provenance fields) are silently
+        ignored, so a combined config+provenance file round-trips back
+        to just the config."""
+        field_names = {f.name for f in dataclasses.fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in field_names})
+
+    @classmethod
+    def from_json(cls, path: str | Path) -> "CycleConfig":
+        """Inverse of ``to_json()``."""
+        with open(path) as fh:
+            data = json.load(fh)
+        return cls.from_dict(data)
 
     @property
     def center_time_str(self) -> str:

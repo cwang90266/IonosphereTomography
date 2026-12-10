@@ -252,6 +252,45 @@ class TestReceiverSigmaTable:
         np.testing.assert_allclose(batch.R, (3.0 ** 2) * np.eye(3))
 
 
+class TestAltitudeDependentObsSigma:
+    """2026-12-09 generalization: obs_sigma as a per-altitude-grid-level
+    profile, resolved per RO ray by interpolating on its own
+    tangent_alt_km; IGS rays (no tangent-point concept) fall back to the
+    profile's mean."""
+
+    def test_ro_ray_sigma_interpolated_from_tangent_altitude(self):
+        grid = np.array([100.0, 200.0, 300.0])
+        profile = np.array([1.0, 2.0, 3.0])
+        cfg = _make_cfg(batch_size=10, altitude_grid=grid, obs_sigma=profile)
+        entry = _make_entry("RO", "2025-11-18T10:00:00", n_rays=3,
+                             tangent_alt_km=[100.0, 150.0, 300.0])
+        batch = observation_stream.batch_entries([entry], cfg)[0]
+        # 100km -> 1.0 exactly; 150km -> halfway between 1.0 and 2.0; 300km -> 3.0
+        np.testing.assert_allclose(np.diag(batch.R), np.array([1.0, 1.5, 3.0]) ** 2)
+
+    def test_igs_ray_falls_back_to_profile_mean(self):
+        grid = np.array([100.0, 200.0, 300.0])
+        profile = np.array([1.0, 2.0, 3.0])
+        cfg = _make_cfg(batch_size=10, altitude_grid=grid, obs_sigma=profile)
+        entry = _make_entry("IGS", "2025-11-18T10:00:00", n_rays=2)
+        batch = observation_stream.batch_entries([entry], cfg)[0]
+        np.testing.assert_allclose(np.diag(batch.R), [2.0 ** 2, 2.0 ** 2])
+
+    def test_receiver_sigma_table_still_takes_priority_over_profile(self, tmp_path):
+        path = tmp_path / "sigma.csv"
+        path.write_text("alt_min_km,alt_max_km,YM08\n0,500,9.0\n")
+        grid = np.array([100.0, 200.0, 300.0])
+        profile = np.array([1.0, 2.0, 3.0])
+        cfg = _make_cfg(batch_size=10, altitude_grid=grid, obs_sigma=profile, receiver_sigma_table_path=path)
+        entry = _make_entry(
+            "RO", "2025-11-18T10:00:00", n_rays=2,
+            label="podTc2_YM08.2025.322.10.06.0022.C22.01_0000.0001_nc",
+            tangent_alt_km=[100.0, 200.0],
+        )
+        batch = observation_stream.batch_entries([entry], cfg)[0]
+        np.testing.assert_allclose(np.diag(batch.R), [9.0 ** 2, 9.0 ** 2])
+
+
 class TestFilterEntryRays:
     def test_all_true_mask_returns_same_entry(self):
         entry = _make_entry("RO", "2025-11-18T10:00:00", n_rays=3)

@@ -119,6 +119,76 @@ class TestFreshBuildRealIri2020:
         assert edp.edps.shape[-1] == cfg.n_ensemble
 
 
+@pytest.mark.skipif(not _has_iri2020, reason="no compiled IRI2020 driver in this environment")
+class TestEdpCacheWiring:
+    """2026-12-09 (refactoring plan Phase 4): a real fresh IRI2020 build,
+    registered into edp_cache's registry, then reused by a second,
+    otherwise-identical cfg -- a genuine cache hit, not just a unit test
+    of edp_cache.py in isolation."""
+
+    def test_second_call_reuses_the_cached_ensemble(self, tmp_path, monkeypatch):
+        cache_dir = tmp_path / "edp_cache"
+        out1 = tmp_path / "run1" / "edp_samples.nc"
+        cfg1 = _make_cfg(
+            edp_samples_output_path=out1,
+            reuse_cached_edp_samples=True, edp_cache_dir=cache_dir,
+        )
+        edp1 = ensemble_init.load_or_build_edp_samples(cfg1)
+        assert out1.exists()
+
+        from Assimilation_Cycle import edp_cache
+        assert edp_cache.lookup(cfg1) == out1.resolve()
+
+        # sampling_parameters_for_cycle is only called on the fresh-build
+        # path (never for a cache hit or a precomputed-file load) -- the
+        # most direct way to prove cfg2 was served from cache, not a
+        # second real IRI2020 build.
+        fresh_build_calls = []
+        orig = ensemble_init.sampling_parameters_for_cycle
+        monkeypatch.setattr(
+            ensemble_init, "sampling_parameters_for_cycle",
+            lambda cfg: (fresh_build_calls.append(1), orig(cfg))[1],
+        )
+
+        out2 = tmp_path / "run2" / "edp_samples.nc"
+        cfg2 = _make_cfg(
+            edp_samples_output_path=out2,
+            reuse_cached_edp_samples=True, edp_cache_dir=cache_dir,
+        )
+        edp2 = ensemble_init.load_or_build_edp_samples(cfg2)
+
+        assert fresh_build_calls == []   # no fresh IRI2020 build happened
+        # out2 still exists (resave-after-load is pre-existing, unrelated
+        # edp_samples_output_path behavior, not something Phase 4 changes)
+        # but its content is the cached ensemble, byte-identical to edp1.
+        assert out2.exists()
+        np.testing.assert_array_equal(edp2.edps, edp1.edps)
+
+    def test_different_geometry_builds_fresh_not_a_false_hit(self, tmp_path):
+        cache_dir = tmp_path / "edp_cache"
+        out1 = tmp_path / "run1" / "edp_samples.nc"
+        cfg1 = _make_cfg(
+            edp_samples_output_path=out1,
+            reuse_cached_edp_samples=True, edp_cache_dir=cache_dir,
+        )
+        ensemble_init.load_or_build_edp_samples(cfg1)
+
+        out2 = tmp_path / "run2" / "edp_samples.nc"
+        cfg2 = _make_cfg(
+            center_lat=50.0,   # different geometry -> different cache key
+            edp_samples_output_path=out2,
+            reuse_cached_edp_samples=True, edp_cache_dir=cache_dir,
+        )
+        ensemble_init.load_or_build_edp_samples(cfg2)
+        assert out2.exists()   # a real fresh build happened, not a false hit
+
+    def test_opt_out_default_never_touches_the_registry(self, tmp_path):
+        cache_dir = tmp_path / "edp_cache"
+        cfg = _make_cfg(edp_cache_dir=cache_dir)   # reuse_cached_edp_samples left at its False default
+        ensemble_init.load_or_build_edp_samples(cfg)
+        assert not (cache_dir / "edp_cache_registry.json").exists()
+
+
 class TestDiagonalBoostWiring:
     def test_disabled_by_default_returns_identical_edps(self, monkeypatch):
         monkeypatch.delenv("IRI2020_PATH", raising=False)
@@ -166,6 +236,47 @@ class TestDiagonalBoostWiring:
         import edp_samples as E
         reloaded = E.EDPSamples.fromNetCDF(str(out))
         np.testing.assert_allclose(reloaded.edps, boosted.edps)
+
+    def test_save_boosted_edp_samples_false_skips_the_boosted_write(self, tmp_path, monkeypatch):
+        """2026-12-09 (Phase 1): save_boosted_edp_samples=False skips only
+        the *boosted* write; the unboosted case is unaffected by this
+        field (test_boost_applied_before_save above already covers the
+        True/default case)."""
+        monkeypatch.delenv("IRI2020_PATH", raising=False)
+        out = tmp_path / "boosted_edp_samples.nc"
+        cfg = _make_cfg(
+            edp_samples_path=_EDP_FIXTURE,
+            diagonal_boost_amplitude=0.5, diagonal_boost_rng_seed=2,
+            edp_samples_output_path=out,
+            save_boosted_edp_samples=False,
+        )
+        edp = ensemble_init.load_or_build_edp_samples(cfg)
+        assert not out.exists()
+        # the in-memory result is still boosted -- only the save is skipped
+        import edp_samples as E
+        original = E.EDPSamples.fromNetCDF(str(_EDP_FIXTURE))
+        assert not np.allclose(edp.edps, original.edps)
+
+    def test_save_boosted_edp_samples_false_has_no_effect_without_boosting(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("IRI2020_PATH", raising=False)
+        out = tmp_path / "edp_samples.nc"
+        cfg = _make_cfg(
+            edp_samples_path=_EDP_FIXTURE,
+            edp_samples_output_path=out,
+            save_boosted_edp_samples=False,
+        )
+        ensemble_init.load_or_build_edp_samples(cfg)
+        assert out.exists()
+
+    def test_saved_file_is_compressed(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("IRI2020_PATH", raising=False)
+        out = tmp_path / "edp_samples.nc"
+        cfg = _make_cfg(edp_samples_path=_EDP_FIXTURE, edp_samples_output_path=out)
+        ensemble_init.load_or_build_edp_samples(cfg)
+
+        import netCDF4
+        with netCDF4.Dataset(out) as ds:
+            assert ds.variables["EDPs"].filters().get("zlib") is True
 
 
 def _synthetic_isr_basis_for_fixture(tmp_path, altitude_grid):

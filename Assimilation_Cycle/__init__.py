@@ -39,6 +39,8 @@ from . import abel_consistency
 from .diagonal_boost import apply_diagonal_boost
 from . import isr_comparison
 from . import isr_pca_basis
+from . import batch_reduction_fields
+from . import edp_cache
 from .package_run import PackageResult, run_package
 
 __all__ = [
@@ -61,6 +63,8 @@ __all__ = [
     "apply_diagonal_boost",
     "isr_comparison",
     "isr_pca_basis",
+    "batch_reduction_fields",
+    "edp_cache",
     "PackageResult",
     "run_package",
 ]

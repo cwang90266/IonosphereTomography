@@ -92,6 +92,7 @@ confirmed with the user (default 400/700km, floor 0.1).
 from __future__ import annotations
 
 import warnings
+from pathlib import Path
 
 import numpy as np
 
@@ -122,12 +123,20 @@ def _altitude_taper(altitude: np.ndarray, start_km: float, end_km: float, floor:
     return 1.0 - frac * (1.0 - floor)
 
 
-def _gaussian_smoothing_matrix(distance: np.ndarray, scale: float) -> np.ndarray:
+def _gaussian_smoothing_matrix(distance: np.ndarray, scale: float | np.ndarray) -> np.ndarray:
     """Row-normalized Gaussian-kernel smoothing matrix from a pairwise
-    ``distance`` matrix and a length ``scale`` (same units)."""
-    if scale <= 0:
-        return np.eye(distance.shape[0])
-    K = np.exp(-0.5 * (distance / scale) ** 2)
+    ``distance`` matrix and a length ``scale`` (same units) -- a scalar
+    (uniform scale for every row) or a 1-D array of length
+    ``distance.shape[0]`` (one scale per target/row point, e.g. an
+    altitude-dependent smoothing length). A row with ``scale <= 0`` gets
+    no smoothing at all (that row becomes a one-hot identity row, exactly
+    reproducing the old scalar behavior's ``np.eye`` short-circuit)."""
+    scale = np.broadcast_to(np.asarray(scale, dtype=float), (distance.shape[0],))
+    identity_rows = scale <= 0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        K = np.exp(-0.5 * (distance / scale[:, None]) ** 2)
+    if identity_rows.any():
+        K[identity_rows] = np.eye(distance.shape[0])[identity_rows]
     return K / K.sum(axis=1, keepdims=True)
 
 
@@ -135,13 +144,24 @@ def _smoothed_normalized_noise(
     shape: tuple[int, int, int],
     altitude: np.ndarray,
     geo: np.ndarray,
-    vertical_scale_km: float,
-    horizontal_scale_km: float,
+    vertical_scale_km: float | np.ndarray,
+    horizontal_scale_km: float | np.ndarray,
     rng: np.random.Generator,
 ) -> np.ndarray:
     """i.i.d. per-member noise, vertically+horizontally Gaussian-smoothed,
     then renormalized per (height, geo) point to exact zero-mean/unit-std
-    across members (see module docstring, point 3)."""
+    across members (see module docstring, point 3).
+
+    ``vertical_scale_km``/``horizontal_scale_km`` may each be a scalar or
+    a 1-D array of length ``shape[0]`` (one value per altitude level --
+    the altitude-dependent smoothing-length generalization). The vertical
+    kernel already varies naturally by row (each row of ``dh`` *is* one
+    altitude level), so a vector there costs nothing extra. The
+    horizontal kernel operates on the (geo, geo) point cloud, which has
+    no height axis of its own, so an altitude-dependent horizontal scale
+    needs one (geo, geo) matrix per *distinct* value actually used --
+    built once per unique value (a single matrix in the common constant
+    -profile case, identical cost to before)."""
     W = rng.standard_normal(size=shape)
 
     dh = np.abs(altitude[:, None] - altitude[None, :])
@@ -149,8 +169,12 @@ def _smoothed_normalized_noise(
     W_v = np.einsum('ij,jgm->igm', K_v, W)
 
     dist_h = _haversine_km(geo[:, 0], geo[:, 1])
-    K_h = _gaussian_smoothing_matrix(dist_h, horizontal_scale_km)
-    W_hv = np.einsum('ij,hjm->him', K_h, W_v)
+    horizontal_scale_km = np.broadcast_to(np.asarray(horizontal_scale_km, dtype=float), (shape[0],))
+    W_hv = np.empty_like(W_v)
+    for scale in np.unique(horizontal_scale_km):
+        mask = horizontal_scale_km == scale
+        K_h = _gaussian_smoothing_matrix(dist_h, float(scale))
+        W_hv[mask] = np.einsum('ij,hjm->him', K_h, W_v[mask])
 
     mean_pt = W_hv.mean(axis=2, keepdims=True)
     centered = W_hv - mean_pt
@@ -162,8 +186,8 @@ def _smoothed_normalized_noise(
 def apply_diagonal_boost(
     edp_samples,
     amplitude: float | None,
-    vertical_scale_km: float = 30.0,
-    horizontal_scale_km: float = 200.0,
+    vertical_scale_km: float | np.ndarray = 30.0,
+    horizontal_scale_km: float | np.ndarray = 200.0,
     rng: np.random.Generator | None = None,
     log_space: bool = False,
     taper_start_km: float = 400.0,
@@ -186,12 +210,17 @@ def apply_diagonal_boost(
         whichever space it's applied (linear density, or ``log10``
         density if ``log_space=True``) (``0``/``None`` -- returns
         ``edp_samples`` unchanged, a no-op).
-    vertical_scale_km : float
-        Gaussian smoothing length along the altitude coordinate (km).
-    horizontal_scale_km : float
+    vertical_scale_km : float or np.ndarray
+        Gaussian smoothing length along the altitude coordinate (km) --
+        a scalar (uniform at every altitude), or a 1-D array of length
+        ``edp_samples.altitude`` (one value per altitude level, i.e. an
+        altitude-dependent smoothing length).
+    horizontal_scale_km : float or np.ndarray
         Gaussian smoothing length over the horizontal point cloud (km,
         great-circle distance) -- handles the unstructured/mesh-based
-        horizontal grid directly, no regular-grid assumption.
+        horizontal grid directly, no regular-grid assumption. Scalar or
+        per-altitude-level array, same shape convention as
+        ``vertical_scale_km``.
     rng : numpy.random.Generator, optional
         Defaults to an unseeded generator; pass one explicitly for
         reproducible comparisons (this codebase's standing lesson from
@@ -275,3 +304,75 @@ def apply_diagonal_boost(
     var_name = boosted.VAR_EDPS
     boosted[var_name] = (boosted[var_name].dims, X_boosted.astype(boosted[var_name].dtype))
     return boosted
+
+
+def reconstruct_boosted_edp_samples(base_path: str | Path, cfg_or_params):
+    """Reconstruct a boosted ensemble from its *unboosted* base file plus
+    the exact boost parameters used, instead of re-saving the full
+    boosted netCDF every run (refactoring plan Phase 1 -- the
+    "save live OR recompute from recorded parameters" pattern, same
+    shape as the Tier R versioned-fallback principle elsewhere in this
+    plan).
+
+    Parameters
+    ----------
+    base_path : str or Path
+        The *unboosted* ``EDPSamples`` file this boost was applied on top
+        of (e.g. the hour folder's canonical ``edp_samples.nc``).
+    cfg_or_params : CycleConfig, or any object/mapping with the same
+        attribute/key names
+        Read generically by attribute (or by key, for a plain ``dict`` --
+        e.g. one loaded straight from a saved ``{label}_config.json``):
+        ``diagonal_boost_amplitude``, ``diagonal_boost_vertical_scale_km``,
+        ``diagonal_boost_horizontal_scale_km``, ``diagonal_boost_log_space``,
+        ``diagonal_boost_taper_start_km``, ``diagonal_boost_taper_end_km``,
+        ``diagonal_boost_taper_floor``, ``diagonal_boost_rng_seed``.
+        Deliberately **not** a fixed positional/keyword signature of its
+        own -- if ``CycleConfig``'s boost parameterization grows (e.g. the
+        scalar -> altitude-dependent-array generalization
+        ``diagonal_boost_vertical_scale_km``/``diagonal_boost_horizontal_scale_km``
+        already support), whatever value is recorded for that field is
+        just passed through unchanged to ``apply_diagonal_boost`` (which
+        already accepts either shape), with no change needed here.
+
+    Returns
+    -------
+    EDPSamples
+        The base ensemble, unmodified, if ``diagonal_boost_amplitude`` is
+        falsy (no boost was applied) -- same no-op convention as
+        ``apply_diagonal_boost``. Otherwise the reconstructed boosted
+        ensemble.
+
+    Notes
+    -----
+    Only bit-exact when run under the **same code version** that produced
+    the original boosted file and with the identical
+    ``diagonal_boost_rng_seed`` -- an unseeded original (``rng_seed=None``)
+    can never be exactly reproduced, by construction. See
+    ``cycle_config.git_provenance()`` for a way to detect (not prevent) a
+    code-version mismatch between the base file's run and a
+    reconstruction attempt.
+    """
+    import edp_samples as E
+
+    def _get(name, default=None):
+        if isinstance(cfg_or_params, dict):
+            return cfg_or_params.get(name, default)
+        return getattr(cfg_or_params, name, default)
+
+    amplitude = _get("diagonal_boost_amplitude")
+    base = E.EDPSamples.fromNetCDF(str(base_path))
+    if not amplitude:
+        return base
+
+    rng = np.random.default_rng(_get("diagonal_boost_rng_seed"))
+    return apply_diagonal_boost(
+        base, amplitude,
+        vertical_scale_km=_get("diagonal_boost_vertical_scale_km", 30.0),
+        horizontal_scale_km=_get("diagonal_boost_horizontal_scale_km", 200.0),
+        rng=rng,
+        log_space=_get("diagonal_boost_log_space", False),
+        taper_start_km=_get("diagonal_boost_taper_start_km", 400.0),
+        taper_end_km=_get("diagonal_boost_taper_end_km", 700.0),
+        taper_floor=_get("diagonal_boost_taper_floor", 0.1),
+    )

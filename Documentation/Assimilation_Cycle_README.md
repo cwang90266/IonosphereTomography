@@ -183,6 +183,56 @@ adjust for different data, different scale, or faster iteration.
 Only fields you're likely to actually touch are described here in depth;
 every field has a docstring in `cycle_config.py` if you need more.
 
+### Saving and loading a full config (2026-12-09)
+
+`run_package` always writes `{label}_config.json` into `output_dir` --
+every `CycleConfig` field, JSON-serialized (`Path` -> `str`, `np.ndarray`
+-> list), including fields no caller explicitly set, so it reflects the
+real values a run actually used, not just what a driver script
+mentioned. This is the single comprehensive, systematically-saved
+parameter record for that run (see Section 4's artifact list).
+
+Build one yourself, or start from a previous run's, with:
+
+```python
+cfg.to_json("my_config.json")             # write
+cfg2 = CycleConfig.from_json("my_config.json")   # read back
+
+d = cfg.to_dict()                          # plain dict, same content
+cfg3 = CycleConfig.from_dict(d)
+```
+
+`from_json`/`from_dict` fill in any field the file omits with
+`CycleConfig`'s own default (useful for a hand-trimmed template that
+only sets the fields you care about, plus the handful with no default --
+`start_time`/`end_time`/`center_lat`/`center_lon`/`radius_km`). A
+ready-to-edit example with altitude-dependent `obs_sigma`/
+`diagonal_boost_vertical_scale_km`/`diagonal_boost_horizontal_scale_km`
+ships at
+[`Documentation/examples/cycle_config_altitude_profiles_template.json`](examples/cycle_config_altitude_profiles_template.json)
+-- see "Altitude-dependent profiles" below.
+
+**Code-version provenance (2026-12-09).** Alongside every field,
+`{label}_config.json` also carries `git_commit` (full SHA), `git_branch`,
+`git_dirty`, and `git_diff_hash` (a sha256 of `git diff HEAD`, set only
+when dirty) -- an unambiguous record of exactly which code produced that
+run's results, captured once via `cycle_config.git_provenance()` at the
+same point the file is written. These are **not** `CycleConfig` fields
+(there's nothing to configure; it's metadata discovered at run time), so
+they live only in the saved JSON, merged in via `to_json`'s `extra=`
+argument:
+
+```python
+from Assimilation_Cycle.cycle_config import git_provenance
+cfg.to_json("my_config.json", extra=git_provenance())
+```
+
+`from_dict`/`from_json` silently ignore any key that isn't a
+`CycleConfig` field, so loading a file that has these extra keys still
+reconstructs a clean config -- the provenance fields just aren't part of
+it. Best-effort: if git itself is unavailable or this isn't a checkout,
+every field comes back `None` rather than raising.
+
 ### Time window and region
 
 | field | meaning |
@@ -394,7 +444,7 @@ comparison.
 | `max_tec_per_batch` | `None` (disabled) | cap on total rays per assimilation batch; set `300` for `Final_Packaging.docx`'s stated default. Entries are never split across batches. |
 | `batch_size` | 200 | fallback entry-count batching policy, used only when `max_tec_per_batch` is `None` |
 | `min_tangent_alt_km` | `None` (disabled) | drop RO rays with `tangent_alt_km` below this before batching; IGS unaffected |
-| `obs_sigma` | 1.0 | TEC observation-error std (TECU); flat constant for every observation when `receiver_sigma_table_path` is unset, otherwise the fallback for IGS and any RO ray the table doesn't cover |
+| `obs_sigma` | 1.0 | TEC observation-error std (TECU); a flat constant (unchanged default behavior) **or** a 1-D array, one value per `altitude_grid` level, making sigma a function of each ray's own tangent altitude (see "Altitude-dependent profiles" below) -- applied to every observation when `receiver_sigma_table_path` is unset, otherwise the fallback for IGS and any RO ray the table doesn't cover |
 | `receiver_sigma_table_path` | `None` (disabled) | path to a per-receiver, per-tangent-altitude-bin TEC sigma CSV (see below); overrides `obs_sigma` wherever it covers a ray |
 
 #### Per-receiver measurement noise (`receiver_sigma_table_path`, opt-in, default off)
@@ -494,8 +544,8 @@ off) but neither has a validated case for turning on yet.
 | field | default | meaning |
 |---|---|---|
 | `diagonal_boost_amplitude` | `None` | injected perturbation's per-point std, as a fraction of that point's own ensemble std (`None`/`0` = disabled, original ensemble used as-is) |
-| `diagonal_boost_vertical_scale_km` | 30.0 | Gaussian smoothing length (km) along altitude for the injected noise field |
-| `diagonal_boost_horizontal_scale_km` | 500.0 (changed from 200.0, see below) | Gaussian smoothing length (km, great-circle) over the horizontal point cloud for the injected noise field |
+| `diagonal_boost_vertical_scale_km` | 30.0 | Gaussian smoothing length (km) along altitude for the injected noise field -- a flat scalar or a 1-D per-altitude-level array (see "Altitude-dependent profiles" below) |
+| `diagonal_boost_horizontal_scale_km` | 500.0 (changed from 200.0, see below) | Gaussian smoothing length (km, great-circle) over the horizontal point cloud for the injected noise field -- scalar or per-altitude-level array, same convention |
 | `diagonal_boost_rng_seed` | `None` | seeds the noise draw -- set and hold fixed for any comparison across boost settings, same standing lesson as `AnalysisConfig.rng` (§14) |
 | `diagonal_boost_taper_start_km` | 400.0 | altitude below which the boost applies at full `diagonal_boost_amplitude` |
 | `diagonal_boost_taper_end_km` | 700.0 | altitude at/above which the boost is held at `diagonal_boost_amplitude x diagonal_boost_taper_floor` (linear ramp between start/end) |
@@ -637,6 +687,62 @@ expensive, and the same full-scale run found it does best *without*
 boosting anyway). Full tables in
 `Runs/Tomography_Test/Data_Assimilation_Cycle/ISR_PCA_Basis/evaluation/`.
 
+### Altitude-dependent profiles: `obs_sigma`, `diagonal_boost_vertical_scale_km`, `diagonal_boost_horizontal_scale_km` (2026-12-09)
+
+These three fields each accept either their original flat scalar
+(unchanged default behavior -- the same value applies at every altitude)
+or a 1-D array with one value per altitude level, so observation noise
+and boost smoothing lengths can vary by altitude instead of being a
+single project-wide constant:
+
+```python
+import numpy as np
+from Assimilation_Cycle.cycle_config import default_altitude_grid
+
+grid = default_altitude_grid()   # 90-900km, 10km steps, 82 levels
+
+cfg = CycleConfig(
+    ...,
+    altitude_grid=grid,
+    obs_sigma=np.where(grid < 150, 3.0, 1.0),                  # noisier below 150km
+    diagonal_boost_vertical_scale_km=np.full(grid.shape, 30.0),   # still flat here
+    diagonal_boost_horizontal_scale_km=np.linspace(300.0, 700.0, grid.size),  # widens with altitude
+)
+```
+
+A ready-to-edit full `CycleConfig` template with all three fields set to
+illustrative (not validated/tuned) altitude profiles ships at
+[`Documentation/examples/cycle_config_altitude_profiles_template.json`](examples/cycle_config_altitude_profiles_template.json)
+-- load it with `CycleConfig.from_json(...)` (see "Saving and loading a
+full config" below), edit the fields you need, and re-save.
+
+**How each field uses its profile:**
+
+- `obs_sigma`: resolved per RO ray by `np.interp`-ing that ray's own
+  `tangent_alt_km` into the profile, against `cfg.altitude_grid` (flat
+  extrapolation beyond the grid's own range). IGS rays (no tangent-point
+  concept) and any RO ray missing `tangent_alt_km` fall back to the
+  profile's mean. `receiver_sigma_table_path`, if set, still overrides
+  either case wherever it covers a ray -- unchanged.
+- `diagonal_boost_vertical_scale_km`: one smoothing length per row of
+  the *ensemble's own* altitude array (`EDPSamples.altitude`), which in
+  precomputed-file mode (`edp_samples_path`) is not necessarily the same
+  length as `cfg.altitude_grid` -- if you're setting this directly
+  (rather than through `cfg.altitude_grid`-sized defaults), match it to
+  whichever ensemble you're actually boosting.
+- `diagonal_boost_horizontal_scale_km`: same altitude indexing as the
+  vertical scale; internally grouped by distinct value so a flat profile
+  (the common case) costs nothing extra over the old scalar path.
+
+A scalar stays a plain `float` (not force-broadcast into an array) --
+`CycleConfig.__post_init__` only validates that a given value, scalar or
+array, is positive everywhere; it does **not** check an array's length
+against `altitude_grid`, since the grid that actually matters isn't
+always `altitude_grid` (see the precomputed-file-mode note above). A
+length mismatch at the point of actual use (e.g. `np.interp` or the
+smoothing-matrix builder) raises there instead, same as any other numpy
+broadcasting error.
+
 ### Batch size and assimilation order (nonlinear styles only)
 
 Unlike a linear Kalman filter, this filter's iterated-Gauss-Newton
@@ -740,6 +846,7 @@ Given `label="foo"`, `output_dir=OUT`, under `OUT` you get (see
 for the exact mapping):
 
 ```
+foo_config.json                        # full CycleConfig record + git_commit/git_branch/git_dirty/git_diff_hash (see Section 3's "Saving and loading a full config")
 foo_iri_sample_inputs.pkl              # step 2
 foo_iri_input_distributions.png        # step 3 -- the REAL driving indices of the ensemble actually built/loaded in step 4 (edp_samples.sampling_parameters), not an independent redraw; a single spike per panel means iri_spread_kwargs was left at its default {} (no spread requested), not a plotting bug
 foo_edp_samples.nc                     # step 4
@@ -759,6 +866,12 @@ foo_{style}/profiles/batchNNNN_{ro_label}.png   # steps 7-8, one per RO per batc
 foo_cross_style_profiles/batchNNNN_{ro_label}.png   # one per RO per batch, all styles overlaid in each of the two panels (same color per style across every RO's figure, solid=forecast/dashed=analysis) -- for comparing styles directly, not per-style output
 foo_style_comparison.png               # step 9
 ```
+
+**If `save_batch_reductions` is set** (Section 12, Phase 3): each style also gets
+`foo_{style}_reductions.nc` -- see Section 12 for its content.
+
+**If `save_observation_operator` is set** (Section 12, Phase 5): each style also gets
+`foo_{style}_obs_operator/batchNNNN.npz` -- one sparse observation operator per batch.
 
 **If `isr_file_path` is set** (Section 9), each of the following also
 appears, per style under `foo_isr_comparison/{style}/` and once more,
@@ -1212,3 +1325,147 @@ cross-style ranking). Reading the plots:
   far less leverage on one specific vertical profile than an RO whose
   tangent point passes close to it (confirmed against real Tromsø data,
   `Impact_Vector_Plan.md` Section 11 step 8).
+
+## 12. Code-refactoring plan features (2026-12-09)
+
+A late-2026 review of real multi-day trade studies (scattered/
+inconsistent run configuration, redundant `edp_samples.nc` copies, no
+cross-run ensemble reuse, a dense observation operator rebuilt from
+scratch everywhere it's needed) led to a phased refactoring plan. Most
+of each field is already covered above, in context, under its own
+phase's actual subject (Section 3's "Saving and loading a full config"
+= Phase 0; "Altitude-dependent profiles" = an ad-hoc generalization
+done alongside Phase 1); this section is the one place that lists every
+phase together with what's genuinely done vs. still open.
+
+### Phase 1 -- one canonical ensemble per hour, boosted-ensemble persistence
+
+The production driver scripts (`run_hourly_*_boost_compare.py`) already
+built/saved one canonical hour-folder `edp_samples.nc` and shared it
+in-memory across the `no_boost`/`boosted` conditions before this phase
+started -- a real finding made *during* this work, not something this
+phase needed to build. The actual gap: those scripts had **no way to
+persist the boosted ensemble at all**, regardless of `--output all/
+minimal`. Fixed by wiring `CycleConfig.save_boosted_edp_samples`
+(default `True` -- the boosted ensemble is a genuine random draw, not a
+deterministic transform of the base, so treat reconstruction as
+unvalidated until proven otherwise) into both `ensemble_init.
+load_or_build_edp_samples` and all 5 driver scripts' own boost-handling
+code path. `diagonal_boost.reconstruct_boosted_edp_samples(base_path,
+cfg_or_params)` rebuilds a boosted ensemble from its saved base +
+recorded boost parameters (reads either a `CycleConfig` or a plain dict,
+e.g. a loaded `{label}_config.json`) -- not yet the default (flip
+`save_boosted_edp_samples=False` once this has been validated end to
+end for your settings, to get the disk savings). Every `edp_samples.nc`
+write (library and driver-script side) is now zlib-compressed
+(`complevel=4`).
+
+### Phase 2 -- ionosonde multi-station parity with ISR
+
+`CycleConfig.additional_ionosonde_file_paths: dict[tag, path]` mirrors
+`additional_isr_file_paths` exactly -- same tag convention, same
+validation. A tag with no matching `additional_isr_file_paths` entry is
+never read (ionosonde is an overlay on an ISR station's own plots, not
+a standalone comparison, same relationship `ionosonde_file_path` always
+had to `isr_file_path`). Verified end to end with two independent
+stations (two ISR files, two ionosonde files): each tag's cross-style
+plot correctly overlays *that station's own* ionosonde data, not the
+primary's.
+
+```python
+cfg = CycleConfig(
+    ...,
+    isr_file_path="/path/to/primary_isr.nc",
+    ionosonde_file_path="/path/to/primary_ionosonde.nc",
+    additional_isr_file_paths={"svl": "/path/to/svalbard_isr.nc"},
+    additional_ionosonde_file_paths={"svl": "/path/to/svalbard_ionosonde.nc"},
+)
+```
+
+### Phase 3 -- per-batch reduction product (narrowed scope -- see below)
+
+**Real scope correction made during this work**: the full Tier R
+reduction product (`Postprocessing/run_evaluation/reductions.py`'s
+`build_raw()`) turned out to be far richer than originally planned --
+grid-wide fields, impact-vector arrays, S13 statistics, per-batch
+ray-to-batch TEC predictions, and a "reference points = ROI centre +
+every validation station in the ROI" concept that lives only in
+`Postprocessing/run_evaluation/geometry.py`. Covering all of that live
+would mean either giving `Assimilation_Cycle` a new dependency on
+`Postprocessing` (which the plan deliberately avoids) or duplicating
+that concept here, with real drift risk. Narrowed, with the user's
+explicit sign-off, to what's genuinely self-contained per batch:
+
+Set `cfg.save_batch_reductions=True` (default `False` -- a new,
+additive artifact with no existing reader yet) to write
+`{label}_{style}_reductions.nc`: forecast/analysis density mean/std/
+log10-std/quantiles at every configured ISR/ionosonde station (not the
+ROI centre), plus the real per-batch `AnalysisDiagnostics` (`converged`/
+`n_iterations`/`final_residual_norm`) -- a correctness fix over the
+only existing consumer (`Postprocessing/run_evaluation/extractors/
+convergence.py`), which otherwise has to scrape a converged-fraction
+estimate from a PNG's pixel heights. See `Assimilation_Cycle.
+batch_reduction_fields`'s module docstring for the full scope boundary
+and the "live-write OR recompute-on-demand from the same pure function"
+pattern it follows (`VERSION`-stamped; `read_dataset_if_current` returns
+`None` on a stale/absent file, the signal to fall back to recomputing).
+
+### Phase 4 -- cross-run EDP ensemble cache
+
+Opt in with `cfg.reuse_cached_edp_samples=True` and
+`cfg.edp_cache_dir="/some/fixed/path/outside/any/run's/output_dir"`:
+before a fresh IRI2020 build, `Assimilation_Cycle.edp_cache` checks a
+JSON registry at `edp_cache_dir` for an *unboosted* base ensemble
+already built with the identical geometry/time/sampling (`center_lat`/
+`center_lon`/`effective_grid_radius_deg`/`horizontal_resolution_deg`/
+`altitude_grid`/`center_time_str`/`iri_spread_kwargs`/`n_ensemble`/
+`iri_rng_seed`); on a hit, loads it instead of rebuilding. A successful
+fresh build (when saved via `edp_samples_output_path`) registers itself
+for later runs. The registry deliberately lives **outside** `output_dir`
+so it survives a run folder being archived off and cleared from local
+disk (this project's staging workflow,
+`Documentation/Run_Evaluation_Database_Plan.md`); every lookup verifies
+the target file still physically exists, pruning a stale entry rather
+than raising. A registry entry recorded under a different git commit
+than the current one triggers a warning, not a cache miss -- verify
+`EDPSamples.genRegionalArea`/`get_IRI2020_EDP` haven't changed in a way
+that matters before trusting an old entry across commits. Verified end
+to end with a real IRI2020 build: a second, otherwise-identical config
+gets served from the registry with zero fresh IRI2020 calls, and the
+reused ensemble is byte-identical to the original.
+
+Unseeded ensemble generation is this project's default, so reuse
+changes "fresh random draw every run" into "fixed draw shared across a
+trade study" -- a conscious choice, which is why this is opt-in, not
+automatic.
+
+### Phase 5 -- sparse observation operator (new capability, not yet the default)
+
+`EDPSamples.get_observation_operator_sparse(podTc2_data, ...)` is a new,
+independent method -- same exact per-ray geometry/weighting math as
+`get_observation_operator`, accumulated into COO triplets instead of a
+dense array, returned as a `scipy.sparse.csr_matrix`. Verified
+numerically identical to the dense method across every code path
+(spherical-symmetry/single-point, inside-mesh barycentric, outside-mesh
+nearest-vertex fallback) and confirmed genuinely sparse at a realistic
+grid size (density well under 5%). `GenericObservationOperator.forward`/
+`forward_ensemble`/`forward_single`/`forward_from_density` all work
+transparently with either a dense or sparse `H_grid` (verified
+directly, not assumed) -- but **`linearized()` (`compose_observation_
+jacobian`) does not**, since it reshapes/elementwise-multiplies `H_grid`
+in ways a sparse matrix doesn't support the same way. Swapping a sparse
+`H_grid` into the live `GenericObservationOperator` the analysis engine
+actually uses would therefore silently break every nonlinear style's
+iterated-Gauss-Newton update -- correctly left undone, not papered
+over. Nothing about the existing dense analysis path changed.
+
+Set `cfg.save_observation_operator=True` (default `False`) to persist
+each batch's operator as a sparse `.npz`
+(`{label}_{style}_obs_operator/batchNNNN.npz`, via
+`scipy.sparse.save_npz`) -- it sparsifies the *existing* dense `H_grid`
+purely for compact storage; the live analysis is unaffected either way.
+Useful for post-processing that needs `H` (`extract_run_diagnostics.py`
+notes rebuilding it is "the slow step, ~1 min" per hour) without
+rebuilding it from raw ray geometry. These files carry no per-file
+git-commit stamp of their own (`.npz` has no attribute slot for it) --
+rely on the run's sibling `{label}_config.json` for that instead.
