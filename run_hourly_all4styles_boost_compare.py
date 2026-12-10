@@ -114,7 +114,7 @@ OUTPUT_ROOT = Path("/mnt/tmp-sbem-ionosphere-tomography/tomography_output")  # =
 CENTER_SITE = "MIL"  # === Edit here ===  switch between MIL/TRO/SVL
 
 # Campaign date range used in LABEL_OF_EACH_RUN and RUN_MESSAGE.Example below becomes "oct1417_2025".
-RUN_DATE_RANGE = ("2025-08-27", "2025-08-27")  # === Edit here ===
+RUN_DATE_RANGE = ("2025-08-25", "2025-08-29")  # === Edit here ===
 
 # Observation ROI radius, also dynamic to run label and message
 ROI_RADIUS_KM = 2000.0  # === Edit here ===
@@ -144,11 +144,16 @@ PCA_DISCARD_SCALE = 1.0  # === Edit here ===
 # Choose the parameterization styles to run.
 DEFAULT_STYLES = [
     #"ANCHOR",
-    "PCA_3D",
+    #"PCA_3D",
     #"PCA_3D_10ex",
-    "PCA_1D",
+    #"PCA_1D",
     #"PCA_1D_10ex",
     #"PCA_1D_10ex_ISR",
+    #"PCA_3D_pow",
+    #"PCA_1D_pow",
+    "SPLINE_pow1p1",
+    "SPLINE_pow_2",
+    
 ]  # === Edit here ===
 
 # Optional reference-run label for reusing the exact hourly IRI ensemble.
@@ -245,7 +250,7 @@ def _compact_number_tag(value: float) -> str:
     """Compact numeric tag: 0.65 -> Op65, 10 -> 10, 2.5 -> 2p5."""
     s = f"{float(value):g}"
     if s.startswith("0."):
-        return "Op" + s[2:]
+        return "0p" + s[2:]
     return s.replace(".", "p").replace("-", "m")
 
 
@@ -347,8 +352,10 @@ BASE_PCA_RETAINING_THRESHOLD = {
 # alpha for the |x|^alpha power-law styles (required, must be > 1).
 # 2.0 is a starting default, not yet tuned by a real-data alpha sweep.
 POW_STYLE_ALPHA = {
-    "PCA_3D_pow": 2.0,
-    "PCA_1D_pow": 2.0,
+    "PCA_3D_pow": 1.1,
+    "PCA_1D_pow": 1.1,
+    #"PCA_3D_pow": 2.0,
+    #"PCA_1D_pow": 2.0,
 }
 
 
@@ -376,6 +383,25 @@ def _hyper_params_for_style(style: str) -> dict:
     if style in POW_STYLE_ALPHA:
         hyper_params["alpha"] = POW_STYLE_ALPHA[style]
     return hyper_params
+
+
+STYLE_DISPLAY = {
+    style: ALL_STYLE_DISPLAY[style]
+    for style in DEFAULT_STYLES
+}
+
+
+def _scaled_retaining_threshold(base_threshold: float) -> float:
+    """Scale discarded variance while keeping the result in (0, 1)."""
+    discarded = 1.0 - float(base_threshold)
+    scaled_discarded = discarded * float(PCA_DISCARD_SCALE)
+    threshold = 1.0 - scaled_discarded
+    if not (0.0 < threshold < 1.0):
+        raise ValueError(
+            "PCA_DISCARD_SCALE produces an invalid retaining threshold: "
+            f"base={base_threshold}, scale={PCA_DISCARD_SCALE}, result={threshold}"
+        )
+    return threshold
 
 
 STYLE_DISPLAY = {

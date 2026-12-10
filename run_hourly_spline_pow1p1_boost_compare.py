@@ -121,13 +121,13 @@ ISR_DIR = Path("/home/pyxis/Test/2026-10-13_ionosphere_tomography/ISR_data")  # 
 OUTPUT_ROOT = Path("/mnt/tmp-sbem-ionosphere-tomography/tomography_output")  # === Edit here ===
 
 # Tomography center: switch between "MIL", "TRO", and "SVL". center lat lon will auto update below yo!
-CENTER_SITE = "MIL"  # === Edit here ===  switch between MIL/TRO/SVL
+CENTER_SITE = "TRO"  # === Edit here ===  switch between MIL/TRO/SVL
 
 # Campaign date range used in LABEL_OF_EACH_RUN and RUN_MESSAGE.Example below becomes "oct1417_2025".
-RUN_DATE_RANGE = ("2025-08-25", "2025-08-29")  # === Edit here ===
+RUN_DATE_RANGE = ("2025-10-14", "2025-10-17")  # === Edit here ===
 
 # Observation ROI radius, also dynamic to run label and message
-ROI_RADIUS_KM = 2000.0  # === Edit here ===
+ROI_RADIUS_KM = 3000.0  # === Edit here ===
 
 # Diagonal covariance boost amplitude. Example 0.3 becomes "Op3Boost" in the label.
 BOOST_AMPLITUDE = 0.3  # === Edit here ===
@@ -246,6 +246,7 @@ BOOST_TAG = _boost_tag(BOOST_AMPLITUDE)
 LABEL_OF_EACH_RUN = (
     f"{CENTER_SITE}_{RUN_RANGE_TAG}_"
     f"ROI{ROI_RADIUS_KM:g}kmRadius_{BOOST_TAG}Boost"
+    f"_PowerLaw1p1Spline_500kmHorizontalBoostScale"
 )
 
 # Keep the run message synchronized automatically with the generated label.
@@ -277,9 +278,11 @@ ISR_FILES = {
 # per-tag counterpart). Leave a site's entry as None (default) if you
 # have no ionosonde file for it; a missing/unset file is skipped with a
 # printed warning, never required.
-TRO_IONOSONDE_FILE = None  # === Edit here === e.g. ISR_DIR / "TROIONO....nc"
+TRO_IONOSONDE_FILE = ("/home/pyxis/Test/2026-10-13_ionosphere_tomography/ionosonde/" + 
+    "TROIonosonde_Ne_Oct1417_2025.nc") # === Edit here === e.g. ISR_DIR / "TROIONO....nc"
 SVL_IONOSONDE_FILE = None  # === Edit here ===
-MIL_IONOSONDE_FILE = None  # === Edit here === e.g. ISR_DIR / "MILIONO_Aug2530_2025.nc"
+MIL_IONOSONDE_FILE = ("/home/pyxis/Test/2026-10-13_ionosphere_tomography/ionosonde/" +
+    "MILIonosonde_Ne_Aug2530_2025.nc") # === Edit here === e.g. ISR_DIR / "MILIONO_Aug2530_2025.nc"
 
 IONOSONDE_FILES = {
     "TRO": TRO_IONOSONDE_FILE,
