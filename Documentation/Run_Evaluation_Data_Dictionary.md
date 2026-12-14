@@ -251,45 +251,52 @@ H4 per-level counts (re-aggregation of bands without staging)
 | `weight_total` |  | sum of g_v(p) over N_{p,k} |
 | `weight_observed` |  | the same over observed entries |
 
-## Table `hour_rank` (level L2, tier raw, version 1)
+## Table `hour_rank` (level L2, tier raw, version 2)
 
-H9-H9b: effective rank and DFS of the noise-scaled observation operator (whole grid, centre and station regions)
+H9-H9b: effective rank and DFS of the noise-scaled observation operator (whole grid, centre and station regions and columns; conditional and marginal)
 
-Parameters: `operator.num_segments` (default 1000), `rank.thresholds` (default [1.0]), `rank.center_radii_km` (default [250.0, 500.0, 1000.0] km), `rank.spectrum_rel_floor` (default 1e-07).
+Parameters: `operator.num_segments` (default 1000), `rank.thresholds` (default [1.0]), `rank.center_radii_km` (default [0.0, 250.0, 500.0, 1000.0] km), `rank.spectrum_rel_floor` (default 1e-07), `rank.noise_model` (default run), `rank.noise_sigma_ref_tecu` (default None TECU), `rank.noise_path_ref_km` (default 4000.0 km), `rank.noise_path_exponent` (default 1.0), `rank.noise_sigma_min_tecu` (default 0.5 TECU), `rank.noise_top_alt_km` (default None km), `rank.marginal_max_rows` (default 12000).
 
 Validation data: isr, ionosonde.
 
 | Column | Unit | Description |
 |---|---|---|
 | `region` |  | roi (whole grid, H9), center (H9a) or a validation station code (H9b) |
-| `radius_km` | km | region radius R_c (empty for roi) |
+| `radius_km` | km | region radius R_c (empty for roi); 0 = the single column at the nearest mesh vertex |
+| `method` |  | conditional (state outside the region known) or marginal (integrated out with its prior spread) |
 | `obs_set` |  | ro or all |
 | `n_rows` |  | n_J, rays of the set |
 | `n_rows_nonzero` |  | rays crossing the region |
 | `n_cols` |  | \|A\|, grid entries of the region (K x vertices) |
 | `n_cols_active` |  | entries with nonzero prior spread |
-| `n_vertices` |  | \|V_A\|, mesh vertices within R_c |
-| `disk_in_mesh_frac` |  | share of the region's disk area inside the mesh |
-| `sigma_tecu` | TECU | observation error used (registry obs_sigma_tecu, else the folder name) |
-| `sigma_source` |  | registry \| folder name \| unknown |
-| `sv1_tecu` | TECU | largest singular value of H_J S |
-| `sv1` |  | largest noise-scaled singular value (sv1_tecu / sigma) |
+| `n_vertices` |  | \|V_A\|, mesh vertices of the region |
+| `vertex_offset_km` | km | column regions: distance from the point to the column's vertex |
+| `disk_in_mesh_frac` |  | share of the region's disk area inside the mesh (column: 1 if the point is inside) |
+| `noise_model` |  | rank.noise_model used: run \| constant \| path_length |
+| `sigma_tecu` | TECU | median observation error sigma_j over the set's rays |
+| `sigma_min_tecu` | TECU | smallest sigma_j |
+| `sigma_max_tecu` | TECU | largest sigma_j |
+| `sigma_source` |  | where sigma_j came from: run config \| registry \| folder name \| path_length (...) \| unknown |
+| `sv1_tecu` | TECU | conditional, one sigma for all rays: largest singular value of H_J S |
+| `sv1` |  | largest noise-scaled singular value |
 | `rank_ge_<t>` |  | number of noise-scaled singular values >= t (rank.thresholds) |
 | `dfs` |  | degrees of freedom for signal, sum s^2/(1+s^2) |
-| `n_sv_stored` |  | singular values stored (>= rank.spectrum_rel_floor x sv1_tecu) |
+| `n_sv_stored` |  | singular values stored (>= rank.spectrum_rel_floor x sv1) |
 | `n_sv_below_floor` |  | singular values below the floor (not resolved, not stored) |
 | `message` |  |  |
 
 ### Detail table `hour_spectrum` (written by `hour_rank`)
 
-H9 spectra: singular values of H_J S (TECU), per region
+H9 spectra: noise-scaled singular values per region and method
 
 | Column | Unit | Description |
 |---|---|---|
 | `region` |  |  |
 | `radius_km` | km |  |
+| `method` |  |  |
 | `obs_set` |  |  |
-| `singular_values_tecu` | TECU | descending list of hat s_i >= the floor |
+| `singular_values` |  | descending noise-scaled s_i >= the floor (empty when sigma is unknown) |
+| `singular_values_tecu` | TECU | conditional with one sigma for all rays (or sigma unknown): singular values of H_J S; else empty |
 
 ## Table `s11` (level L3, tier raw, version 1)
 
@@ -793,8 +800,15 @@ H8 per station and calibration period
 | `h7.bin_km` | 10.0 | km | yes | altitude bins (from the lowest model height) of the per-profile minimum tangent distance, for band re-aggregation |
 | `summary.percentiles` | [10.0, 50.0, 90.0] | % | no | percentiles of the hour summaries (the 50th is named median) |
 | `rank.thresholds` | [1.0] |  | no | H9 - a pattern counts when its noise-scaled singular value is at least this |
-| `rank.center_radii_km` | [250.0, 500.0, 1000.0] | km | yes | H9a/H9b - radii of the regions around the ROI centre and each validation station |
+| `rank.center_radii_km` | [0.0, 250.0, 500.0, 1000.0] | km | yes | H9a/H9b - radii of the regions around the ROI centre and each validation station; 0 = the single column (all heights) at the mesh vertex nearest the point |
 | `rank.spectrum_rel_floor` | 1e-07 |  | yes | H9 - singular values below this fraction of the largest are not resolved and not stored (counted) |
+| `rank.noise_model` | run |  | yes | H9 - observation error sigma_j per ray. run = as the run's assimilation built R (its *_config.json - flat obs_sigma, altitude profile, receiver table; runs without one use the registry sigma); constant = the registry's single sigma; path_length = sigma_ref (L_j / rank.noise_path_ref_km)^rank.noise_path_exponent, at least rank.noise_sigma_min_tecu, L_j the path length below rank.noise_top_alt_km |
+| `rank.noise_sigma_ref_tecu` | None | TECU | yes | H9 path_length model - sigma at the reference path length; null = the run's single sigma (registry, else folder name) |
+| `rank.noise_path_ref_km` | 4000.0 | km | yes | H9 path_length model - reference path length L_ref (an RO ray from a 550 km LEO has about 4,900 km below the LEO with a 100 km tangent point, 3,700 km with 300 km) |
+| `rank.noise_path_exponent` | 1.0 |  | yes | H9 path_length model - exponent p of (L_j / L_ref) |
+| `rank.noise_sigma_min_tecu` | 0.5 | TECU | yes | H9 path_length model - lower bound of sigma_j (rays with little or no path below the top height) |
+| `rank.noise_top_alt_km` | None | km | yes | H9 path_length model - top height of the path length (spherical Earth); null = each ray's receiver height (RO, below the LEO), the hour's median RO receiver height for ground receivers |
+| `rank.marginal_max_rows` | 12000 |  | yes | H9 marginal - largest ray count for which the dense n_J x n_J Cholesky factor (8 n_J^2 bytes) is formed; above it the marginal values are left empty with a message |
 | `context.sza_day_max_deg` | 85.0 | deg | no | context - day when the solar zenith angle is at most this |
 | `context.sza_night_min_deg` | 100.0 | deg | no | context - night when the solar zenith angle is at least this (terminator in between) |
 | `h1.launch_gap_min` | 60.0 | min | no | H1 - an hour starting more than this after all earlier hours of the run ended begins a new launch (driver process) |

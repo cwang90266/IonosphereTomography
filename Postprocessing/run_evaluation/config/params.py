@@ -45,7 +45,7 @@ def coerce(name: str, value, schema: dict[str, dict]):
             return int(value)
         if isinstance(default, float):
             return float(value)
-        if isinstance(default, list):
+        if isinstance(default, list) or default is None:     # null default: optional number (or null again)
             return yaml.safe_load(value)
     return value
 

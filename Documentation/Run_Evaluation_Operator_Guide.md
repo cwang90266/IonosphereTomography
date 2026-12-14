@@ -137,9 +137,14 @@ python -m Postprocessing.run_evaluation.cli extract --store DB --from-store
 (`code_version`, `counts`, `ray_geometry`, `context`, `coverage`, `hour_rank`) and about 3 GB of memory at
 the peak (`hour_rank`). Run at most `memory / 3.5 GB` sessions in parallel. `code_version` reads the
 `hourly_summary.csv` of every hour of a run once per session (to find the launches), so the first hour of each
-run takes a little longer. `hour_rank` needs the observation error of each run (`obs_sigma_tecu` in the
-registry, or `ObsN` / `NTECUObsErr` in the folder name); without it the spectrum is stored and the ranks are
-left empty until the registry is completed (no re-staging needed).
+run takes a little longer. `hour_rank` needs the observation error of each run. It takes the per-ray errors
+from the run's own `<label>_config.json` (runs from 2026-12-10 on). Older runs use `obs_sigma_tecu` in the
+registry, or `ObsN` / `NTECUObsErr` in the folder name. Without any of these the ranks are left empty. Correcting
+`obs_sigma_tecu` in the registry later makes `hour_rank` stale, and the run must be staged again. If a run used a
+receiver sigma table (`receiver_sigma_table_path`), that file must exist at the same path on the server;
+otherwise the message column says so and the table's values are missing. `hour_rank` also computes the
+"marginal" ranks: one dense matrix of 8 × (rays)² bytes per hour, which is 0.9 GB for 10,700 rays. Above
+`rank.marginal_max_rows` rays (12,000) they are skipped.
 
 ## 5. Changing a parameter
 

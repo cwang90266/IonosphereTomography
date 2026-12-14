@@ -154,7 +154,8 @@ class HourContext:
         via size and modification time, read fresh because 'reductions' may have just rewritten them); the others
         on the hour folder (input_signature)."""
         if getattr(mod, "TIER", "raw") != "M":
-            return self.input_signature
+            extra = getattr(mod, "signature_extra", None)    # inputs outside the hour folder (e.g. registry sigma)
+            return self.input_signature + (f"+{extra(self)}" if extra else "")
         parts = []
         for cond, style, p in self.reduction_keys():
             st = p.stat()

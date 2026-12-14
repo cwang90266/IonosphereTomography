@@ -200,33 +200,176 @@ def test_spectrum_known_singular_values():
     assert nzr == 6 and np.allclose(sv[:4], s_true, rtol=1e-8) and np.allclose(sv[4:], 0, atol=1e-6)
     sv2, _ = hour_rank.spectrum(H, np.arange(9), np.full(9, 2.0))      # S scales singular values
     assert np.allclose(sv2[:4], 2 * s_true)
-    r5 = hour_rank.reduce(sv[:4], 5.0, [1.0, 2.0])
+    r5 = hour_rank.reduce(sv[:4] / 5.0, [1.0, 2.0])
     assert r5["rank_ge_1"] == 3 and r5["rank_ge_2"] == 2
     assert r5["dfs"] == pytest.approx(sum(x * x / (1 + x * x) for x in s_true / 5.0))
-    r10 = hour_rank.reduce(sv[:4], 10.0, [1.0])                       # doubling sigma halves every s
+    r10 = hour_rank.reduce(sv[:4] / 10.0, [1.0])                      # doubling sigma halves every s
     assert r10["sv1"] == pytest.approx(r5["sv1"] / 2) and r10["rank_ge_1"] == 2
     sub, _ = hour_rank.spectrum(H, np.arange(5), np.ones(9))          # fewer columns: no larger
     assert (sub[:4] <= sv[:4] + 1e-9).all()
 
 
+def _marginal_brute(H, S, sigma, A):
+    """Singular values of R_eff^-1/2 H_A S_A, R_eff = diag(sigma^2) + H_~A S_~A^2 H_~A^T (dense, direct)."""
+    out = np.setdiff1d(np.arange(H.shape[1]), A)
+    Reff = np.diag(sigma ** 2) + H[:, out] @ np.diag(S[out] ** 2) @ H[:, out].T
+    Li = np.linalg.inv(np.linalg.cholesky(Reff))
+    return np.linalg.svd(Li @ H[:, A] @ np.diag(S[A]), compute_uv=False)
+
+
+def test_marginal_matches_brute_force_and_bounds():
+    rng = np.random.default_rng(3)
+    M, N = 12, 30
+    H = rng.random((M, N)) * (rng.random((M, N)) < 0.4)
+    S = rng.uniform(0.5, 3.0, N)
+    sigma = rng.uniform(1.0, 4.0, M)                                  # a different error for each ray
+    Hw = sp.csr_matrix(H / sigma[:, None])
+    mg = hour_rank.Marginal(Hw, S, np.arange(N))
+    for A in (np.arange(5), np.array([2, 7, 11, 19, 25, 29]), np.arange(0, N, 2)):
+        s_m = mg.spectrum(A)
+        k = min(len(A), M)
+        assert np.allclose(s_m[:k], _marginal_brute(H, S, sigma, A)[:k], rtol=1e-8, atol=1e-10)
+        s_c, _ = hour_rank.spectrum(Hw, A, S)
+        assert (s_m[:k] <= s_c[:k] + 1e-10).all()                    # integrating out adds noise
+    # the whole grid: marginal = conditional
+    s_c, _ = hour_rank.spectrum(Hw, np.arange(N), S)
+    assert np.allclose(mg.spectrum(np.arange(N))[:M], s_c[:M], rtol=1e-6)
+    # generalised whitening: R^-1/2 H S with R = diag(sigma^2) is the row-scaled operator
+    s_g = np.linalg.svd(np.diag(1 / sigma) @ H @ np.diag(S), compute_uv=False)
+    assert np.allclose(s_c[:M], s_g, rtol=1e-8)
+
+
+def test_chord_inside_sphere():
+    r = 6371.0 + 550.0
+    rt = 6371.0 + 300.0
+    L = np.sqrt(r ** 2 - rt ** 2)
+    rec = np.array([[rt, L, 0.0]])                                    # tangent point (rt, 0, 0), ray along y
+    gnss = np.array([[rt, -20000.0, 0.0]])
+    assert G.chord_inside_sphere_km(rec, gnss, r)[0] == pytest.approx(2 * L)
+    assert G.chord_inside_sphere_km(rec, gnss, 6000.0)[0] == 0.0     # misses the sphere
+    up = np.array([[0.0, 0.0, r]]), np.array([[0.0, 0.0, r + 20000.0]])   # upward from the sphere surface
+    assert G.chord_inside_sphere_km(*up, r)[0] == pytest.approx(0.0, abs=1e-9)
+
+
+def _rows(out, **kw):
+    df = pd.DataFrame(out["hour_rank"])
+    for k, v in kw.items():
+        df = df[df[k] == v]
+    return df
+
+
 def test_hour_rank_extractor(hour):
     out = hour_rank.extract(ctx_for(hour, registry={"MIL_test_R2k_Obs5": {"obs_sigma_tecu": 5.0}}))
     df = pd.DataFrame(out["hour_rank"])
-    roi = df[(df.region == "roi") & (df.obs_set == "ro")].iloc[0]
+    assert set(df.method) == {"conditional", "marginal"}
+    roi = _rows(out, region="roi", obs_set="ro", method="conditional").iloc[0]
     assert roi["sigma_tecu"] == 5.0 and roi["sigma_source"] == "registry" and roi["n_rows"] == 6
+    assert roi["noise_model"] == "run"
     assert roi["n_cols"] == ALT.size * 81 and 0 <= roi["rank_ge_1"] <= 6 and roi["dfs"] <= 6
-    for Rc in (250.0, 500.0, 1000.0):
-        c = df[(df.region == "center") & (df.radius_km == Rc) & (df.obs_set == "ro")].iloc[0]
+    roim = _rows(out, region="roi", obs_set="ro", method="marginal").iloc[0]
+    assert roim["dfs"] == pytest.approx(roi["dfs"]) and roim["rank_ge_1"] == roi["rank_ge_1"]
+    for Rc in (0.0, 250.0, 500.0, 1000.0):
+        c = _rows(out, region="center", radius_km=Rc, obs_set="ro", method="conditional").iloc[0]
+        m = _rows(out, region="center", radius_km=Rc, obs_set="ro", method="marginal").iloc[0]
         assert c["dfs"] <= roi["dfs"] + 1e-9 and c["rank_ge_1"] <= roi["rank_ge_1"]
-    c250 = df[(df.region == "center") & (df.radius_km == 250.0)].iloc[0]
+        assert m["dfs"] <= c["dfs"] + 1e-9 and m["rank_ge_1"] <= c["rank_ge_1"]
+    col = _rows(out, region="center", radius_km=0.0, obs_set="ro", method="conditional").iloc[0]
+    assert col["n_vertices"] == 1 and col["n_cols"] == ALT.size and col["rank_ge_1"] <= ALT.size
+    assert col["vertex_offset_km"] == pytest.approx(0.0, abs=1e-6) and col["disk_in_mesh_frac"] == 1.0
+    assert col["n_rows_nonzero"] >= 3                                # the three rays of p_center cross it
+    c250 = _rows(out, region="center", radius_km=250.0, method="conditional").iloc[0]
     assert c250["n_vertices"] == 3 and c250["disk_in_mesh_frac"] == pytest.approx(1.0)   # E/W neighbours at 204 km
     assert set(df.obs_set) == {"ro", "all"}                           # 'all' copied when no IGS
     spec = pd.DataFrame(out["hour_spectrum"])
-    s = np.array(spec[(spec.region == "roi")].iloc[0]["singular_values_tecu"])
-    assert s[0] == pytest.approx(roi["sv1_tecu"], rel=1e-6) and (np.diff(s) <= 1e-6).all()
+    sr = spec[(spec.region == "roi") & (spec.method == "conditional")].iloc[0]
+    s, st = np.array(sr["singular_values"]), np.array(sr["singular_values_tecu"])
+    assert st[0] == pytest.approx(roi["sv1_tecu"], rel=1e-6) and (np.diff(st) <= 1e-6).all()
+    assert np.allclose(s, st / 5.0, rtol=1e-6) and s[0] == pytest.approx(roi["sv1"], rel=1e-6)
+    sm = spec[(spec.region == "center") & (spec.radius_km == 0.0) & (spec.method == "marginal")].iloc[0]
+    assert len(sm["singular_values_tecu"]) == 0                       # TECU spectrum only for conditional
     # sigma from the folder name when not registered
     out2 = hour_rank.extract(ctx_for(hour))
     assert pd.DataFrame(out2["hour_rank"]).iloc[0]["sigma_source"] == "folder name"
+
+
+def test_hour_rank_sigma_unknown(hour):
+    h2 = hour.parent.parent / "MIL_test_R2k" / hour.name
+    h2.parent.mkdir()
+    hour.rename(h2)
+    out = hour_rank.extract(ctx_for(h2))
+    c = _rows(out, region="roi", method="conditional").iloc[0]
+    m = _rows(out, region="center", radius_km=0.0, method="marginal").iloc[0]
+    assert np.isnan(c["rank_ge_1"]) and c["sv1_tecu"] > 0 and "unknown" in c["message"]
+    assert np.isnan(m["dfs"]) and "marginal needs" in m["message"]
+
+
+def _config(hour, **kw):
+    cfg = dict(label="x", obs_sigma=5.0, altitude_grid=ALT.tolist(), receiver_sigma_table_path=None)
+    cfg.update(kw)
+    (hour / "no_boost" / "x_config.json").write_text(json.dumps(cfg))
+
+
+def test_run_noise_matches_assimilation(hour, tmp_path):
+    """sigma_j rebuilt from the run's config equals the assimilation's own R (observation_stream)."""
+    from Assimilation_Cycle.observation_stream import _resolve_obs_sigma_profile
+    from observation_preparation.receiver_sigma_table import load_receiver_sigma_table, sigma_for_entry
+    prof = np.linspace(8.0, 3.0, ALT.size)
+    table = tmp_path / "rx.csv"
+    pd.DataFrame({"alt_min_km": [0.0, 200.0], "alt_max_km": [199.9, 1000.0], "p_center": [2.0, np.nan],
+                  "p_north": [np.nan, 9.0]}).to_csv(table, index=False)
+    _config(hour, obs_sigma=prof.tolist(), receiver_sigma_table_path=str(table))
+    rays = G.load_rays(hour)
+    sig, notes = hour_rank.sigma_from_run_config(hour_rank.run_noise_config(hour), rays, ALT)
+    assert not notes
+    tab = load_receiver_sigma_table(table)
+    from types import SimpleNamespace
+    exp = []
+    for o, row in rays.profiles.iterrows():
+        idx = np.where(rays.obs == o)[0]
+        ent = SimpleNamespace(obs_type="RO", n_rays=len(idx), tangent_alt_km=rays.tangent_saved[idx],
+                              label=row["label"], rec_id=row["rec_id"], obs_source=row["obs_source"])
+        exp.append(sigma_for_entry(ent, tab, _resolve_obs_sigma_profile(ent, ALT, prof)))
+    assert np.allclose(sig, np.concatenate(exp))
+    assert sig[0] == 2.0 and sig[4] == 9.0                            # table: p_center < 200 km, p_north >= 200 km
+    assert sig[1] == pytest.approx(np.interp(250.0, ALT, prof))       # blank cell: the profile
+    out = hour_rank.extract(ctx_for(hour, registry={"MIL_test_R2k_Obs5": {"obs_sigma_tecu": 5.0}}))
+    r = _rows(out, region="roi", method="conditional", obs_set="ro").iloc[0]
+    assert r["sigma_source"] == "run config" and r["sigma_min_tecu"] == 2.0 and r["sigma_max_tecu"] == 9.0
+    assert np.isnan(r["sv1_tecu"])                                    # no single sigma: no TECU spectrum
+    # missing table: profile only, with a message
+    _config(hour, obs_sigma=prof.tolist(), receiver_sigma_table_path=str(tmp_path / "gone.csv"))
+    out = hour_rank.extract(ctx_for(hour))
+    assert "not found" in _rows(out, region="roi", method="conditional").iloc[0]["message"]
+
+
+def test_noise_models_and_staleness(hour):
+    reg = {"MIL_test_R2k_Obs5": {"obs_sigma_tecu": 5.0}}
+    ctx = ctx_for(hour, registry=reg)
+    rays = G.load_rays(hour)
+    # path_length: sigma_j = sigma_ref (L_j / L_ref)^p; below the LEO, L_j = 2 sqrt(r_leo^2 - p_j^2), p_j the
+    # ray's closest approach to the Earth's centre
+    ctx.shared.params.update({"rank.noise_model": "path_length", "rank.noise_path_ref_km": 4000.0,
+                              "rank.noise_path_exponent": 1.0})
+    sig, info = hour_rank.ray_sigma(ctx, rays, ALT)
+    L = hour_rank.path_below_km(rays, None)
+    r_leo = np.linalg.norm(rays.rec, axis=1)
+    p = np.linalg.norm(np.cross(rays.rec, rays.gnss), axis=1) / np.linalg.norm(rays.gnss - rays.rec, axis=1)
+    assert np.allclose(L, 2 * np.sqrt(r_leo ** 2 - p ** 2))
+    assert np.allclose(sig, np.maximum(0.5, 5.0 * L / 4000.0)) and info["sigma_source"].startswith("path_length")
+    L700 = hour_rank.path_below_km(rays, 700.0)                       # a fixed top above the LEO: longer paths
+    assert (L700 > L).all()
+    ctx.shared.params.update({"rank.noise_model": "constant"})
+    assert np.allclose(hour_rank.ray_sigma(ctx, rays, ALT)[0], 5.0)
+    ctx.shared.params.update({"rank.noise_model": "nonsense"})
+    with pytest.raises(ValueError):
+        hour_rank.ray_sigma(ctx, rays, ALT)
+    # the input signature follows the registry sigma and the run's noise settings
+    s1 = ctx_for(hour, registry=reg).signature_for(hour_rank)
+    s2 = ctx_for(hour, registry={"MIL_test_R2k_Obs5": {"obs_sigma_tecu": 10.0}}).signature_for(hour_rank)
+    _config(hour)
+    s3 = ctx_for(hour, registry=reg).signature_for(hour_rank)
+    assert len({s1, s2, s3}) == 3
+    assert ctx_for(hour, registry=reg).signature_for(counts) == ctx_for(hour).signature_for(counts)
 
 
 # ---- H1 --------------------------------------------------------------------------------------------

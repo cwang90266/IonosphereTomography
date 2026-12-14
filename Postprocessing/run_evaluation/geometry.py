@@ -28,6 +28,24 @@ def haversine_km(lat1, lon1, lat2, lon2):
     return 2 * R_E_KM * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
 
 
+def chord_inside_sphere_km(a: np.ndarray, b: np.ndarray, r: np.ndarray | float) -> np.ndarray:
+    """Length (km) of each segment a->b (n, 3 ECEF km) inside the sphere of radius ``r`` (km) about the Earth's
+    centre."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    d = b - a
+    dd = np.einsum("ij,ij->i", d, d)
+    half_b = np.einsum("ij,ij->i", a, d)
+    c = np.einsum("ij,ij->i", a, a) - np.asarray(r, float) ** 2
+    disc = half_b ** 2 - dd * c
+    out = np.zeros(len(a))
+    ok = (disc > 0) & (dd > 0)
+    sq = np.sqrt(disc[ok])
+    t1 = np.clip((-half_b[ok] - sq) / dd[ok], 0.0, 1.0)
+    t2 = np.clip((-half_b[ok] + sq) / dd[ok], 0.0, 1.0)
+    out[ok] = (t2 - t1) * np.sqrt(dd[ok])
+    return out
+
+
 def ecef_to_lla(xyz_km):
     """ECEF (km, last axis xyz) -> geodetic lat (deg), lon (deg), alt (km), WGS84."""
     from EDPSamples.edp_samples import _ecef_to_geodetic
