@@ -105,8 +105,27 @@ def _load_or_compute_igs(cfg: CycleConfig) -> list[ObservationEntry]:
     return entries
 
 
+def _resolve_obs_sigma_profile(
+    entry: ObservationEntry, altitude_grid: np.ndarray, obs_sigma: float | np.ndarray,
+) -> np.ndarray:
+    """Per-ray fallback sigma (TECU) from ``cfg.obs_sigma``: a flat
+    scalar (unchanged behavior -- the same value for every ray) or a 1-D
+    array with one value per ``altitude_grid`` level (altitude-dependent
+    sigma, 2026-12-09). For the array case, RO rays are resolved by
+    ``np.interp``-ing their own ``tangent_alt_km`` into that profile
+    (flat extrapolation beyond the grid's own range); IGS rays (no
+    tangent-point concept) and any RO ray with no recorded tangent
+    altitude fall back to the profile's mean."""
+    obs_sigma = np.asarray(obs_sigma, dtype=float)
+    if obs_sigma.ndim == 0:
+        return np.full(entry.n_rays, float(obs_sigma))
+    if entry.obs_type != "RO" or entry.tangent_alt_km is None:
+        return np.full(entry.n_rays, float(obs_sigma.mean()))
+    return np.interp(np.asarray(entry.tangent_alt_km, dtype=float), altitude_grid, obs_sigma)
+
+
 def _entries_to_batch(
-    entries: list[ObservationEntry], obs_sigma: float, batch_index: int,
+    entries: list[ObservationEntry], obs_sigma: np.ndarray, altitude_grid: np.ndarray, batch_index: int,
     sigma_table: ReceiverSigmaTable | None = None,
 ) -> CycleBatch:
     rec = np.concatenate([np.asarray(e.rec_ecef_km) for e in entries], axis=1)
@@ -114,7 +133,10 @@ def _entries_to_batch(
     tec = np.concatenate([np.asarray(e.tec) for e in entries])
     obs_type = np.concatenate([np.full(e.n_rays, e.obs_type) for e in entries])
     n = tec.shape[0]
-    sigma = np.concatenate([sigma_for_entry(e, sigma_table, obs_sigma) for e in entries])
+    sigma = np.concatenate([
+        sigma_for_entry(e, sigma_table, _resolve_obs_sigma_profile(e, altitude_grid, obs_sigma))
+        for e in entries
+    ])
     R = np.diag(sigma ** 2)
 
     dates = [e.date for e in entries if e.date is not None]
@@ -220,16 +242,19 @@ def batch_entries(entries: list[ObservationEntry], cfg: CycleConfig) -> list[Cyc
         chunk_rays = 0
         for e in entries:
             if chunk and chunk_rays + e.n_rays > cfg.max_tec_per_batch:
-                batches.append(_entries_to_batch(chunk, cfg.obs_sigma, batch_index=len(batches), sigma_table=sigma_table))
+                batches.append(_entries_to_batch(
+                    chunk, cfg.obs_sigma, cfg.altitude_grid, batch_index=len(batches), sigma_table=sigma_table))
                 chunk, chunk_rays = [], 0
             chunk.append(e)
             chunk_rays += e.n_rays
         if chunk:
-            batches.append(_entries_to_batch(chunk, cfg.obs_sigma, batch_index=len(batches), sigma_table=sigma_table))
+            batches.append(_entries_to_batch(
+                chunk, cfg.obs_sigma, cfg.altitude_grid, batch_index=len(batches), sigma_table=sigma_table))
     else:
         for i in range(0, len(entries), cfg.batch_size):
             chunk = entries[i:i + cfg.batch_size]
-            batches.append(_entries_to_batch(chunk, cfg.obs_sigma, batch_index=len(batches), sigma_table=sigma_table))
+            batches.append(_entries_to_batch(
+                chunk, cfg.obs_sigma, cfg.altitude_grid, batch_index=len(batches), sigma_table=sigma_table))
     return batches
 
 

@@ -42,9 +42,10 @@ from Ensemble_Kalman_Engine import EnsembleState
 from Ensemble_Kalman_Engine.analysis_engine import AnalysisConfig
 from Ensemble_Kalman_Engine.driver import GeneralEnKFDriver
 
-from .cycle_config import CycleConfig
+from .cycle_config import CycleConfig, git_provenance
 from . import iri_selection, ensemble_init, observation_stream, output, isr_comparison, impact_vectors
 from . import abel_consistency
+from . import batch_reduction_fields
 from .isr_pca_basis import resolve_hyper_params_for_style
 from .cycle_driver import CycleResult, run_cycle
 
@@ -212,12 +213,25 @@ def run_package(cfg: CycleConfig) -> PackageResult:
     for isr_tag, isr_path in cfg.additional_isr_file_paths.items():
         isr_by_tag[str(isr_tag)] = isr_comparison.load_isr_dataset(isr_path)
 
-    # Independent ionosonde calibration check, paired with the primary
-    # ISR station only (cycle_config.py's ionosonde_file_path docstring).
-    ionosonde_dataset = (
-        isr_comparison.load_ionosonde_dataset(cfg.ionosonde_file_path)
-        if cfg.ionosonde_file_path is not None else None
-    )
+    # Independent ionosonde calibration check -- same tag convention as
+    # isr_by_tag above (2026-12-09, refactoring plan Phase 2: multi-station
+    # parity with ISR). A tag with no matching isr_by_tag entry is never
+    # read -- ionosonde is an overlay on an ISR station's own plots, not
+    # a standalone comparison.
+    ionosonde_by_tag: dict[str, Any] = {}
+    if cfg.ionosonde_file_path is not None:
+        ionosonde_by_tag[""] = isr_comparison.load_ionosonde_dataset(cfg.ionosonde_file_path)
+    for isr_tag, ionosonde_path in cfg.additional_ionosonde_file_paths.items():
+        ionosonde_by_tag[str(isr_tag)] = isr_comparison.load_ionosonde_dataset(ionosonde_path)
+
+    # Reference stations for the optional per-batch reduction product
+    # (refactoring plan Phase 3, narrowed scope, 2026-12-09) -- every
+    # configured ISR station's own location, same tags as isr_by_tag.
+    # Only used when cfg.save_batch_reductions is set.
+    reduction_stations: dict[str, tuple[float, float]] = {
+        tag: (isr_dataset.station.lat, isr_dataset.station.lon)
+        for tag, isr_dataset in isr_by_tag.items()
+    }
 
     # -- Impact-vector query points (Impact_Vector_Plan.md Section 7/10),
     #    optional -- explicit points plus, when a primary ISR file is
@@ -272,6 +286,19 @@ def run_package(cfg: CycleConfig) -> PackageResult:
     if cfg.igs_observations_output_path is None and cfg.obs_sources in ("IGS", "both"):
         cfg = replace(cfg, igs_observations_output_path=out / f"{cfg.label}_igs_observations.nc")
     batches = observation_stream.assemble(cfg)
+
+    # Full, systematically-saved parameter record for this run (2026-12-09
+    # refactoring request): every CycleConfig field, including ones no
+    # caller explicitly set -- e.g. diagonal_boost_horizontal_scale_km
+    # shows up here as its real default even when a driver script never
+    # mentions it. Written here, after every `cfg = replace(cfg, ...)`
+    # output-path auto-resolution above has already happened, so the saved
+    # file reflects the actual resolved paths rather than the pre
+    # -resolution `None` placeholders. git_provenance() adds an
+    # unambiguous code-version reference to the same file (git_commit/
+    # git_branch/git_dirty/git_diff_hash) -- code version doesn't vary
+    # within a single run_package() call, so it's captured once here.
+    cfg.to_json(out / f"{cfg.label}_config.json", extra=git_provenance())
 
     all_entries = _collect_unique_entries(batches)
 
@@ -447,10 +474,13 @@ def run_package(cfg: CycleConfig) -> PackageResult:
         isr_collectors = {
             tag: isr_comparison.IsrComparisonCollector(
                 edp_samples, isr_dataset,
-                ionosonde=ionosonde_dataset if tag == "" else None,
+                ionosonde=ionosonde_by_tag.get(tag),
             )
             for tag, isr_dataset in isr_by_tag.items()
         }
+
+        per_batch_station_stats: list[dict] = []
+        per_batch_convergence: list[dict] = []
 
         def _on_batch(batch, obs_operator, ensemble_forecast, ensemble_analysis, outcome,
                       _style_dir=style_dir, _style=style, _isr_collectors=isr_collectors, _pes=pes):
@@ -459,16 +489,48 @@ def run_package(cfg: CycleConfig) -> PackageResult:
                     batch, obs_operator, ensemble_forecast, ensemble_analysis, outcome
                 )
 
+            if cfg.save_observation_operator:
+                # refactoring plan Phase 5 (2026-12-09): sparsify the
+                # operator's existing dense H_grid purely for compact
+                # storage -- never fed back into the live analysis, which
+                # is unaffected (see CycleConfig.save_observation_operator's
+                # docstring for why).
+                import scipy.sparse
+                op_dir = out / f"{cfg.label}_{_style}_obs_operator"
+                op_dir.mkdir(parents=True, exist_ok=True)
+                scipy.sparse.save_npz(
+                    op_dir / f"batch{batch.batch_index:04d}.npz",
+                    scipy.sparse.csr_matrix(obs_operator.H_grid),
+                )
+
             if cfg.compute_impact_vectors and impact_vector_points and batch.entry_ray_ranges:
                 _run_impact_vectors_for_batch(
                     batch, obs_operator, ensemble_forecast, outcome, _style, _style_dir, _pes,
                 )
 
             ro_here = [(e, s) for e, s in batch.entry_ray_ranges if e.obs_type == "RO"]
+            decoded_forecast = decoded_analysis = None
+            if ro_here or cfg.save_batch_reductions:
+                decoded_forecast = obs_operator.decode(ensemble_forecast.to_param_shape())
+                decoded_analysis = obs_operator.decode(ensemble_analysis.to_param_shape())
+
+            if cfg.save_batch_reductions:
+                # refactoring plan Phase 3 (narrowed scope, 2026-12-09):
+                # self-contained per-batch station stats + real convergence
+                # diagnostics -- see batch_reduction_fields.py's module
+                # docstring for what this deliberately does NOT cover yet.
+                per_batch_station_stats.append({
+                    tag: batch_reduction_fields.station_profile_stats(
+                        edp_samples, decoded_forecast, decoded_analysis, lat, lon,
+                    )
+                    for tag, (lat, lon) in reduction_stations.items()
+                })
+                per_batch_convergence.append(
+                    batch_reduction_fields.batch_convergence_summary(outcome.diagnostics)
+                )
+
             if not ro_here:
                 return
-            decoded_forecast = obs_operator.decode(ensemble_forecast.to_param_shape())
-            decoded_analysis = obs_operator.decode(ensemble_analysis.to_param_shape())
             # Full forecast-ensemble TEC (2026-11-12 user request #1: the TEC
             # panel showed only the forecast *mean*, with no indication of
             # the prior ensemble's spread, unlike the EDP panel) -- computed
@@ -523,6 +585,16 @@ def run_package(cfg: CycleConfig) -> PackageResult:
                             on_batch=_on_batch)
         wall_time_s = time.time() - t0
 
+        if cfg.save_batch_reductions and per_batch_convergence:
+            reductions_ds = batch_reduction_fields.build_dataset(
+                np.asarray(edp_samples.altitude, dtype=float),
+                reduction_stations, per_batch_station_stats, per_batch_convergence,
+            )
+            batch_reduction_fields.write_dataset(
+                reductions_ds, out / f"{cfg.label}_{style}_reductions.nc",
+                extra_attrs=git_provenance(),
+            )
+
         _savefig(_safe_plot(lambda: output.plot_rmse_reduction(result)), style_dir / "rmse_reduction.png")
         _savefig(_safe_plot(lambda: output.plot_rank_histogram(result)), style_dir / "rank_histogram.png")
         _savefig(_safe_plot(lambda: output.plot_effective_rank_series(result)), style_dir / "effective_rank.png")
@@ -566,7 +638,7 @@ def run_package(cfg: CycleConfig) -> PackageResult:
                     model_altitude,
                     percentile=cfg.isr_range_percentile,
                     style=style,
-                    ionosonde=ionosonde_dataset if isr_tag == "" else None,
+                    ionosonde=ionosonde_by_tag.get(isr_tag),
                 )),
                 isr_dir / "range_comparison.png",
             )
@@ -701,7 +773,7 @@ def run_package(cfg: CycleConfig) -> PackageResult:
                 cfg.end_time,
                 model_altitude,
                 percentile=cfg.isr_range_percentile,
-                ionosonde=ionosonde_dataset if isr_tag == "" else None,
+                ionosonde=ionosonde_by_tag.get(isr_tag),
             )),
             isr_cross_dir / "range_comparison.png",
         )

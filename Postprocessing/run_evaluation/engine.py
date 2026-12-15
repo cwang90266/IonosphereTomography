@@ -154,7 +154,7 @@ def plan(db: Database, roots, extractors=None, runs=None, hours=None, force=Fals
     mods = extractor_modules(extractors)
     versions = {m.NAME: version_key(m, params, validation) for m in mods}
     done = {m.NAME: db.tables.done(m.NAME) for m in mods}
-    shared = Shared(params=params)
+    shared = Shared(params=params, registry=db.registry)     # registry: part of some input signatures
     rows = []
     for h in _staged(roots, runs, hours):
         ctx = HourContext(h, shared)

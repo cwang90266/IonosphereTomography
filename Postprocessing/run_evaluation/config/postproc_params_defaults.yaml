@@ -139,14 +139,49 @@ rank.thresholds:
   description: H9 - a pattern counts when its noise-scaled singular value is at least this
   needs_staging: false
 rank.center_radii_km:
-  default: [250.0, 500.0, 1000.0]
+  default: [0.0, 250.0, 500.0, 1000.0]
   unit: km
-  description: H9a/H9b - radii of the regions around the ROI centre and each validation station
+  description: H9a/H9b - radii of the regions around the ROI centre and each validation station; 0 = the single column (all heights) at the mesh vertex nearest the point
   needs_staging: true
 rank.spectrum_rel_floor:
   default: 1.0e-7
   unit: ""
   description: H9 - singular values below this fraction of the largest are not resolved and not stored (counted)
+  needs_staging: true
+rank.noise_model:
+  default: run
+  unit: ""
+  description: H9 - observation error sigma_j per ray. run = as the run's assimilation built R (its *_config.json - flat obs_sigma, altitude profile, receiver table; runs without one use the registry sigma); constant = the registry's single sigma; path_length = sigma_ref (L_j / rank.noise_path_ref_km)^rank.noise_path_exponent, at least rank.noise_sigma_min_tecu, L_j the path length below rank.noise_top_alt_km
+  needs_staging: true
+rank.noise_sigma_ref_tecu:
+  default: null
+  unit: TECU
+  description: H9 path_length model - sigma at the reference path length; null = the run's single sigma (registry, else folder name)
+  needs_staging: true
+rank.noise_path_ref_km:
+  default: 4000.0
+  unit: km
+  description: H9 path_length model - reference path length L_ref (an RO ray from a 550 km LEO has about 4,900 km below the LEO with a 100 km tangent point, 3,700 km with 300 km)
+  needs_staging: true
+rank.noise_path_exponent:
+  default: 1.0
+  unit: ""
+  description: H9 path_length model - exponent p of (L_j / L_ref)
+  needs_staging: true
+rank.noise_sigma_min_tecu:
+  default: 0.5
+  unit: TECU
+  description: H9 path_length model - lower bound of sigma_j (rays with little or no path below the top height)
+  needs_staging: true
+rank.noise_top_alt_km:
+  default: null
+  unit: km
+  description: H9 path_length model - top height of the path length (spherical Earth); null = each ray's receiver height (RO, below the LEO), the hour's median RO receiver height for ground receivers
+  needs_staging: true
+rank.marginal_max_rows:
+  default: 12000
+  unit: ""
+  description: H9 marginal - largest ray count for which the dense n_J x n_J Cholesky factor (8 n_J^2 bytes) is formed; above it the marginal values are left empty with a message
   needs_staging: true
 context.sza_day_max_deg:
   default: 85.0

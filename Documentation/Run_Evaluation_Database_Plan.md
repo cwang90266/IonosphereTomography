@@ -316,13 +316,13 @@ Parameters defined so far (defaults confirmed 2026-12-01):
 | `h6.tangent_thresholds_km` | 100, 150, 200, 300 | H6 hour summary | No (per-RO table) |
 | `h7.distance_thresholds_km` | 250, 500, 1000 | H7 hour summary | No (per-RO table) |
 | `h7.bin_km` | 10 km | H7 per-profile minima by tangent-altitude bin | Yes |
-| `rank.thresholds`, `rank.center_radii_km`, `rank.spectrum_rel_floor` | see 8.0b.14 | H9–H9b | see below |
+| `rank.thresholds`, `rank.center_radii_km`, `rank.spectrum_rel_floor`, `rank.noise_*`, `rank.marginal_max_rows` | see 8.0b.14, 8.0b.14a | H9–H9b | see below |
 | `context.sza_day_max_deg`, `context.sza_night_min_deg` | 85°, 100° | context day/terminator/night class | No |
 | `summary.percentiles` | 10, 50, 90 | all hour summaries | No |
 | `rank.thresholds` ($\tilde\tau$) | 1 | H9–H9b | No (spectrum stored) |
-| `rank.center_radii_km` ($R_c$) | 250, 500, 1000 | H9a, H9b | Yes |
+| `rank.center_radii_km` ($R_c$) | 0 (column), 250, 500, 1000 | H9a, H9b | Yes |
 | `rank.spectrum_rel_floor` | $10^{-7}$ | H9–H9b (stored spectrum) | Yes |
-| `obs_sigma_tecu` (registry, not a parameter) | per run | H9–H9b | No while $\sigma$ is one constant per run (8.0b.14) |
+| `obs_sigma_tecu` (registry, not a parameter) | per run | H9–H9b | Yes: part of H9's input signature (8.0b.14a) |
 | `tec.rel_floor_tecu` ($y_{\min}$) | 1 TECU | S5 | No (per-ray Tier R product) |
 | `edp.isr_max_dt_min` ($\Delta t_{\max}$) | 30 min (window $\pm 30$ min) | S7, S8 | No (Tier R station profiles) |
 | `edp.iono_bottomside_only` | true | S7, S8 | No |
@@ -1176,6 +1176,8 @@ second station.
   stores $\hat s_i$, so the ranks and DFS for any $\sigma$ follow without recomputation. A correction of
   `obs_sigma_tecu` in the registry, or a new threshold, then needs no staging. For a run with
   per-observation $\sigma_j$, $\tilde s_i$ is stored directly and marked `scaled=per_observation`.
+  *Superseded in version 2 (8.0b.14a):* $\sigma_j$ enters the spectrum, which is stored noise-scaled; a
+  change of the registry $\sigma$ makes H9 stale and needs the run staged.
 * **Computation.** Singular values come from the eigenvalues of the smaller Gram matrix: $GG^{\mathsf T}$
   ($n_J \times n_J$) or $G^{\mathsf T}G$ (columns × columns), with $G = H^J S$ or $H^J_A S_A$, formed from
   the sparse operator, in float64, with `numpy.linalg.eigvalsh`; $\hat s_i = \sqrt{\max(\lambda_i, 0)}$.
@@ -1209,6 +1211,64 @@ second station.
   * For a station-centred run, H9b equals H9a for that station.
   * On the example hour, the leading 50 singular values agree with `scipy.sparse.linalg.svds` to $10^{-6}$
     relative.
+
+#### 8.0b.14a Generalisation (extractor version 2, 2026-12-14): centre column, marginal rank, per-ray error
+
+**Whitened operator with any observation error.** With observation-error covariance $R_J$ (diagonal,
+$\sigma_j^2$, as in the assimilation; a full $R_J$ would use its Cholesky factor $R_J = L L^{\mathsf T}$ in
+place of $R_J^{1/2}$),
+
+$$G = R_J^{-1/2} H^J S, \qquad G_A = G[:, A] .$$
+
+In whitened coordinates the posterior covariance is $(I + G^{\mathsf T} G)^{-1}$ whatever $R_J$ is, so the
+threshold $\tilde s_i \ge 1$ keeps its meaning (variance at least halved) and the DFS formula is unchanged.
+With one $\sigma$ for all rays, $G = H^J S/\sigma$ as before.
+
+**Observation error per ray** (`rank.noise_model`):
+
+* `run` (default): $\sigma_j$ rebuilt exactly as the run's assimilation built $R$
+  (`Assimilation_Cycle.observation_stream._entries_to_batch`) from the run's `<label>_config.json`: flat
+  `obs_sigma`, or an `obs_sigma` profile on `altitude_grid` interpolated at each RO ray's tangent altitude
+  (IGS rays: the profile's mean), then the per-receiver table (`receiver_sigma_table_path`) where it covers
+  the ray's receiver and tangent altitude. Runs without a config file (before 2026-12-10) use the registry's
+  `obs_sigma_tecu` (else the folder name). A missing receiver table is reported in `message`.
+* `constant`: the registry's single $\sigma$ for every ray (version-1 behaviour).
+* `path_length`: $\sigma_j = \max\!\big(\sigma_{\min},\ \sigma_{\mathrm{ref}}\,(L_j/L_{\mathrm{ref}})^{p}\big)$,
+  with $L_j$ the length of the ray below the top height (default: the ray's receiver height, i.e. below the
+  LEO; spherical Earth). A model for experiments, not what any run used.
+
+The registry $\sigma$ and the run's noise settings (and the receiver table's size and time) are part of
+the input signature: a change makes H9 stale. The spectrum stored is the noise-scaled one
+(`singular_values`); the TECU spectrum of $H^J S$ is stored as well where it is meaningful (conditional,
+one $\sigma$ for all rays, or $\sigma$ unknown).
+
+**Centre column.** $R_c = 0$ in `rank.center_radii_km` (now the default first entry) is the region of one
+vertex, the mesh vertex $v_0$ nearest the point, over all $K$ levels: $A = \{s(k, v_0) : k = 1..K\}$, so
+$r \le K$. Computed for the ROI centre and each station (H9a, H9b); the distance from the point to $v_0$ is
+recorded (`vertex_offset_km`). Its values scale with the mesh spacing (a ray's weight on one vertex is
+proportional to the path length within the vertex's interpolation support), so they are comparable only
+between runs on the same grid.
+
+**Two definitions per region** (column `method`):
+
+* `conditional` (version 1): singular values of $G_A$; the state outside $A$ is treated as known, an upper
+  bound on what the rays determine about $A$.
+* `marginal`: the state outside $A$ is uncertain with its prior spread and integrated out. Then
+  $R_{\mathrm{eff}} = R_J + H^J_{\bar A} S_{\bar A}^2 H^{J\mathsf T}_{\bar A}$ and the singular values are
+  those of $R_{\mathrm{eff}}^{-1/2} H^J_A S_A$. Computed through the full problem: with
+  $C = I + G G^{\mathsf T}$ ($n_J \times n_J$, one Cholesky factor per hour and ray set),
+  $Q_A = G_A^{\mathsf T} C^{-1} G_A$ is the region's block of the averaging kernel and its eigenvalues are
+  $q_i = \tilde s_i^2 / (1+\tilde s_i^2)$, so $\tilde s_i^2 = q_i/(1-q_i)$, $\mathrm{DFS}_A = \mathrm{tr}\,Q_A$
+  and $r_A = \#\{q_i \ge 1/2\}$. For the whole grid the two definitions coincide;
+  $\tilde s_i^{\mathrm{marg}} \le \tilde s_i^{\mathrm{cond}}$. Skipped above `rank.marginal_max_rows` rays
+  (dense $C$: $8 n_J^2$ bytes).
+
+*Verified:* the marginal values equal a direct computation with $R_{\mathrm{eff}}$ on random operators with
+a different $\sigma_j$ per ray; $\sigma_j$ from a run config equals the assimilation's own
+`_resolve_obs_sigma_profile` + `sigma_for_entry`; the path length equals $2\sqrt{r_{\mathrm{LEO}}^2 - p_j^2}$.
+On the Tromsø 3,000 km hour 2025-10-15 12 UT ($\sigma$ = 5 TECU; 2,482 RO rays): centre column
+$\tilde s_1$ 0.89 / 0.35 (conditional / marginal), rank 0 / 0, DFS 0.77 / 0.22; 1,000 km region rank 76 / 45,
+DFS 80.5 / 57.3. The marginal values add about 4 s to the hour (94 s in all, 0.7 GB).
 
 #### 8.0b.15 First results (M3 acceptance, 27 Aug 2025 14 UT, PowerLaw2 spline runs, 500 km boost scale)
 

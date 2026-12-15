@@ -2406,10 +2406,191 @@ class EDPSamples(xr.Dataset):
 
         # Convert final integral path lengths to TEC Units (1 TECU = 1e16)
         H /= 1e16
-        
+
         return H
-    
-    
+
+    def get_observation_operator_sparse(
+        self, podTc2_data: dict, num_segments: int = 1000, max_extrap_m: float = 1_000_000.0
+    ) -> "scipy.sparse.csr_matrix":
+        """
+        Sparse (``scipy.sparse.csr_matrix``) equivalent of
+        :meth:`get_observation_operator` (refactoring plan Phase 5,
+        2026-12-09) -- identical per-ray geometry/weighting math,
+        accumulating into COO triplets instead of writing into a dense
+        ``(n_rays, n_height * n_geo)`` array (each row has nonzero weight
+        at only a handful of mesh-triangle/altitude-plane columns the
+        ray's segments actually cross, so the dense array is almost
+        entirely zeros at any real grid size).
+
+        **Deliberately a separate, new method, not a replacement for**
+        :meth:`get_observation_operator`, **and not yet wired into any
+        live analysis path.** ``GenericObservationOperator.forward``/
+        ``forward_ensemble``/``forward_single``/``forward_from_density``
+        all work transparently with a sparse ``H_grid`` (verified: scipy
+        sparse-times-dense ``@`` returns a plain ``ndarray``, same
+        contract those methods already promise) -- but ``linearized()``
+        (``compose_observation_jacobian``) does **not**: it calls
+        ``H_grid.reshape(...)``/elementwise ``*`` with 3-D broadcasting
+        that scipy sparse matrices don't support the same way dense
+        arrays do. Swapping a sparse ``H_grid`` into the live
+        ``GenericObservationOperator`` the analysis engine actually uses
+        would silently break every nonlinear style's iterated-Gauss
+        -Newton update (which calls ``linearized()``) -- correctly left
+        unresolved here, not papered over, per the plan's own
+        "benchmark + keep dense available, this is the highest-risk
+        phase" caution. This method exists for callers that only need
+        ``H`` for prediction (``forward*``) or for persisting a batch's
+        operator to disk (``cfg.save_observation_operator``), where its
+        memory/IO savings apply with no such risk.
+
+        Returns
+        -------
+        scipy.sparse.csr_matrix, shape (n_rays, n_height * n_geo)
+            Numerically identical to ``get_observation_operator(...)
+            .toarray()`` wherever rows overlap this is tested against.
+        """
+        import scipy.sparse
+        from scipy.spatial import cKDTree
+        import pyproj
+
+        altitude = self.altitude
+        geolocation = self.geolocation
+        n_height = len(altitude)
+        n_geo = geolocation.shape[0]
+        n_state_vars = n_height * n_geo
+
+        LEO = podTc2_data['rec_ecef_km']
+        GNSS = podTc2_data['gnss_ecef_km']
+        n_rays = LEO.shape[1]
+
+        rows: list[np.ndarray] = []
+        cols: list[np.ndarray] = []
+        data: list[np.ndarray] = []
+
+        transformer = pyproj.Transformer.from_crs(
+            pyproj.CRS.from_proj4("+proj=geocent +ellps=WGS84 +datum=WGS84"),
+            pyproj.CRS.from_proj4("+proj=longlat +ellps=WGS84 +datum=WGS84"),
+            always_xy=True
+        )
+
+        if n_geo > 1:
+            centroid_lon = float(np.mean(geolocation[:, 0]))
+            centroid_lat = float(np.mean(geolocation[:, 1]))
+            extrap_proj = pyproj.Proj(proj='aeqd', lat_0=centroid_lat,
+                                       lon_0=centroid_lon, ellps='WGS84')
+            mesh_x, mesh_y = extrap_proj(geolocation[:, 0], geolocation[:, 1])
+            tree = cKDTree(np.column_stack([mesh_x, mesh_y]))
+
+        def _add(i: int, idx: np.ndarray, val: np.ndarray) -> None:
+            if idx.size:
+                rows.append(np.full(idx.shape, i, dtype=np.int64))
+                cols.append(idx)
+                data.append(val)
+
+        for i in tqdm(range(n_rays), desc="Building sparse H Matrix"):
+            t = np.linspace(0, 1, num_segments)
+            ray_points = GNSS[:, i:i+1] + (LEO[:, i:i+1] - GNSS[:, i:i+1]) * t
+
+            diffs = np.diff(ray_points, axis=1)
+            dl_m = np.linalg.norm(diffs, axis=0) * 1000.0
+
+            midpoints = (ray_points[:, :-1] + ray_points[:, 1:]) / 2.0
+
+            lons, lats, alts_m = transformer.transform(
+                midpoints[0, :] * 1e3,
+                midpoints[1, :] * 1e3,
+                midpoints[2, :] * 1e3
+            )
+            alts_km = alts_m / 1000.0
+
+            valid_mask = (alts_km >= altitude[0]) & (alts_km <= altitude[-1])
+            if not np.any(valid_mask):
+                continue
+
+            dl_m_v = dl_m[valid_mask]
+            lats_v = lats[valid_mask]
+            lons_v = lons[valid_mask]
+            alts_km_v = alts_km[valid_mask]
+
+            idx_alt, w_alt = interp_heights(altitude, alts_km_v)
+            a_idx0 = idx_alt
+            a_idx1 = idx_alt + 1
+            aw0 = w_alt[:, 0]
+            aw1 = w_alt[:, 1]
+
+            if n_geo == 1:
+                _add(i, a_idx0, dl_m_v * aw0)
+                _add(i, a_idx1, dl_m_v * aw1)
+
+            else:
+                tri_idx, bary = find_containing_triangles(
+                    np.column_stack([lons_v, lats_v]),
+                    geolocation,
+                    self.mesh,
+                    return_bary=True
+                )
+
+                inside = tri_idx != -1
+                outside = tri_idx == -1
+
+                if np.any(inside):
+                    t_idx = tri_idx[inside]
+                    v0 = self.mesh[t_idx, 0]
+                    v1 = self.mesh[t_idx, 1]
+                    v2 = self.mesh[t_idx, 2]
+
+                    bw0 = bary[inside, 0]
+                    bw1 = bary[inside, 1]
+                    bw2 = bary[inside, 2]
+
+                    a0_in = a_idx0[inside]
+                    a1_in = a_idx1[inside]
+                    aw0_in = aw0[inside]
+                    aw1_in = aw1[inside]
+                    dl_in = dl_m_v[inside]
+
+                    _add(i, a0_in * n_geo + v0, dl_in * bw0 * aw0_in)
+                    _add(i, a0_in * n_geo + v1, dl_in * bw1 * aw0_in)
+                    _add(i, a0_in * n_geo + v2, dl_in * bw2 * aw0_in)
+
+                    _add(i, a1_in * n_geo + v0, dl_in * bw0 * aw1_in)
+                    _add(i, a1_in * n_geo + v1, dl_in * bw1 * aw1_in)
+                    _add(i, a1_in * n_geo + v2, dl_in * bw2 * aw1_in)
+
+                if np.any(outside):
+                    out_x, out_y = extrap_proj(lons_v[outside], lats_v[outside])
+                    dist_m, near_v = tree.query(np.column_stack([out_x, out_y]))
+                    within_cap = dist_m <= max_extrap_m
+
+                    if np.any(within_cap):
+                        a0_out = a_idx0[outside][within_cap]
+                        a1_out = a_idx1[outside][within_cap]
+                        aw0_out = aw0[outside][within_cap]
+                        aw1_out = aw1[outside][within_cap]
+                        dl_out = dl_m_v[outside][within_cap]
+                        near_v_capped = near_v[within_cap]
+
+                        _add(i, a0_out * n_geo + near_v_capped, dl_out * aw0_out)
+                        _add(i, a1_out * n_geo + near_v_capped, dl_out * aw1_out)
+
+        if rows:
+            all_rows = np.concatenate(rows)
+            all_cols = np.concatenate(cols)
+            all_data = np.concatenate(data).astype(np.float32) / 1e16
+        else:
+            all_rows = np.zeros(0, dtype=np.int64)
+            all_cols = np.zeros(0, dtype=np.int64)
+            all_data = np.zeros(0, dtype=np.float32)
+
+        # coo_matrix sums duplicate (row, col) entries on conversion to
+        # CSR -- the same accumulate-at-repeated-index behavior
+        # np.add.at gives the dense path above (a ray's segments can
+        # legitimately revisit the same flattened state index).
+        H = scipy.sparse.coo_matrix(
+            (all_data, (all_rows, all_cols)), shape=(n_rays, n_state_vars),
+        ).tocsr()
+        return H
+
     def forward_model_mesh_tec(self, podTc2_data: dict, sample_idx: int = 0, num_segments: int = 1000) -> np.ndarray:
             """
             Simulate Total Electron Content (TEC) for radio occultation rays through the EDP mesh.

@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from Assimilation_Cycle.diagonal_boost import apply_diagonal_boost
+from Assimilation_Cycle.diagonal_boost import apply_diagonal_boost, reconstruct_boosted_edp_samples
 
 
 def _make_synthetic_edp_samples(n_height=6, n_members=400, seed=0):
@@ -396,3 +396,98 @@ class TestLogSpace:
         linear = apply_diagonal_boost(edp, 0.3, rng=np.random.default_rng(42), log_space=False)
         log = apply_diagonal_boost(edp, 0.3, rng=np.random.default_rng(42), log_space=True)
         assert not np.allclose(linear.edps, log.edps)
+
+
+class TestReconstructBoostedEdpSamples:
+    """2026-12-09 (refactoring plan Phase 1): rebuild a boosted ensemble
+    from its saved unboosted base + recorded boost parameters, instead of
+    re-saving the full boosted netCDF every run."""
+
+    def _save_base(self, tmp_path, n_members=200):
+        edp = _make_synthetic_edp_samples(n_members=n_members)
+        path = tmp_path / "base_edp_samples.nc"
+        edp.saveNetCDF(str(path))
+        return path, edp
+
+    def test_matches_direct_apply_diagonal_boost_with_a_dict(self, tmp_path):
+        path, edp = self._save_base(tmp_path)
+        params = dict(
+            diagonal_boost_amplitude=0.4,
+            diagonal_boost_vertical_scale_km=15.0,
+            diagonal_boost_horizontal_scale_km=300.0,
+            diagonal_boost_log_space=True,
+            diagonal_boost_rng_seed=11,
+            diagonal_boost_taper_start_km=350.0,
+            diagonal_boost_taper_end_km=600.0,
+            diagonal_boost_taper_floor=0.2,
+        )
+        reconstructed = reconstruct_boosted_edp_samples(path, params)
+
+        direct = apply_diagonal_boost(
+            edp, 0.4, vertical_scale_km=15.0, horizontal_scale_km=300.0,
+            rng=np.random.default_rng(11), log_space=True,
+            taper_start_km=350.0, taper_end_km=600.0, taper_floor=0.2,
+        )
+        np.testing.assert_array_equal(reconstructed.edps, direct.edps)
+
+    def test_works_with_a_cycleconfig_like_object_not_just_a_dict(self, tmp_path):
+        from dataclasses import dataclass
+
+        @dataclass
+        class _FakeCfg:
+            diagonal_boost_amplitude: float
+            diagonal_boost_rng_seed: int
+            diagonal_boost_vertical_scale_km: float = 30.0
+            diagonal_boost_horizontal_scale_km: float = 500.0
+            diagonal_boost_log_space: bool = False
+            diagonal_boost_taper_start_km: float = 400.0
+            diagonal_boost_taper_end_km: float = 700.0
+            diagonal_boost_taper_floor: float = 0.1
+
+        path, edp = self._save_base(tmp_path)
+        cfg = _FakeCfg(diagonal_boost_amplitude=0.3, diagonal_boost_rng_seed=5)
+        reconstructed = reconstruct_boosted_edp_samples(path, cfg)
+        # _FakeCfg's own field defaults (30.0/500.0, mirroring CycleConfig's
+        # real defaults) are what should get used -- not
+        # apply_diagonal_boost's own bare-call defaults (30.0/200.0), since
+        # the attribute is present on cfg, not missing.
+        direct = apply_diagonal_boost(
+            edp, 0.3, vertical_scale_km=30.0, horizontal_scale_km=500.0,
+            rng=np.random.default_rng(5),
+        )
+        np.testing.assert_array_equal(reconstructed.edps, direct.edps)
+
+    def test_accepts_altitude_dependent_array_params_unchanged(self, tmp_path):
+        """The 2026-12-09 scalar -> altitude-profile generalization just
+        passes through unchanged -- no special-casing needed here."""
+        path, edp = self._save_base(tmp_path)
+        n_height = edp.altitude.shape[0]
+        vertical = np.linspace(10.0, 40.0, n_height)
+        horizontal = np.linspace(200.0, 600.0, n_height)
+        params = dict(
+            diagonal_boost_amplitude=0.3,
+            diagonal_boost_vertical_scale_km=vertical,
+            diagonal_boost_horizontal_scale_km=horizontal,
+            diagonal_boost_rng_seed=3,
+        )
+        reconstructed = reconstruct_boosted_edp_samples(path, params)
+        direct = apply_diagonal_boost(
+            edp, 0.3, vertical_scale_km=vertical, horizontal_scale_km=horizontal,
+            rng=np.random.default_rng(3),
+        )
+        np.testing.assert_array_equal(reconstructed.edps, direct.edps)
+
+    def test_zero_or_missing_amplitude_returns_base_unchanged(self, tmp_path):
+        path, edp = self._save_base(tmp_path)
+        result = reconstruct_boosted_edp_samples(path, {"diagonal_boost_amplitude": None})
+        np.testing.assert_array_equal(result.edps, edp.edps)
+
+    def test_defaults_match_apply_diagonal_boosts_own_defaults(self, tmp_path):
+        """A dict that only sets amplitude/seed should reproduce the same
+        result as apply_diagonal_boost's own keyword defaults."""
+        path, edp = self._save_base(tmp_path)
+        reconstructed = reconstruct_boosted_edp_samples(
+            path, {"diagonal_boost_amplitude": 0.5, "diagonal_boost_rng_seed": 9},
+        )
+        direct = apply_diagonal_boost(edp, 0.5, rng=np.random.default_rng(9))
+        np.testing.assert_array_equal(reconstructed.edps, direct.edps)

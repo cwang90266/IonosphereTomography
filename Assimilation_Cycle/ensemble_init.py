@@ -20,6 +20,7 @@ import numpy as np
 
 from Ensemble_Kalman_Engine import EnsembleState
 
+from . import edp_cache
 from .cycle_config import CycleConfig
 from .diagonal_boost import apply_diagonal_boost
 from .iri_selection import sampling_parameters_for_cycle
@@ -69,25 +70,45 @@ def load_or_build_edp_samples(cfg: CycleConfig):
     ``edp_samples_output_path`` (if set) reflects the ensemble actually
     used downstream. Applies uniformly whether the base ensemble was just
     built or loaded from a cache, so a shared cached base can be boosted
-    differently per run without re-saving a separate file each time."""
+    differently per run without re-saving a separate file each time.
+
+    ``cfg.save_boosted_edp_samples`` (default ``True``, refactoring plan
+    Phase 1) gates whether a *boosted* result actually gets written to
+    ``edp_samples_output_path`` -- set ``False`` to skip it once
+    ``diagonal_boost.reconstruct_boosted_edp_samples`` has been validated
+    for your settings; has no effect on an unboosted ensemble, which is
+    always saved when ``edp_samples_output_path`` is set.
+
+    ``cfg.reuse_cached_edp_samples`` (default ``False``, refactoring plan
+    Phase 4) checks ``edp_cache.py``'s cross-run registry for a matching
+    *unboosted* base ensemble before building fresh, and registers a
+    freshly-built one (when saved) for later runs to reuse -- see
+    ``edp_cache.py``'s module docstring."""
     import edp_samples as E
 
+    fresh_build = False
     if cfg.edp_samples_path is not None:
         edp = E.EDPSamples.fromNetCDF(str(cfg.edp_samples_path))
     else:
-        sampling_parameters = sampling_parameters_for_cycle(cfg)
-        edp = E.EDPSamples(
-            DateTime=cfg.center_time_str,
-            geo_type="Regional",
-            altitude=cfg.altitude_grid,
-            sampling_parameters=sampling_parameters,
-            evaluate_iri=1,
-            Lon=cfg.center_lon, Lat=cfg.center_lat, radius=cfg.effective_grid_radius_deg,
-            dLat=cfg.horizontal_resolution_deg,
-        )
-        _replace_nan_density(edp)
+        cached_path = edp_cache.lookup(cfg) if cfg.reuse_cached_edp_samples else None
+        if cached_path is not None:
+            edp = E.EDPSamples.fromNetCDF(str(cached_path))
+        else:
+            sampling_parameters = sampling_parameters_for_cycle(cfg)
+            edp = E.EDPSamples(
+                DateTime=cfg.center_time_str,
+                geo_type="Regional",
+                altitude=cfg.altitude_grid,
+                sampling_parameters=sampling_parameters,
+                evaluate_iri=1,
+                Lon=cfg.center_lon, Lat=cfg.center_lat, radius=cfg.effective_grid_radius_deg,
+                dLat=cfg.horizontal_resolution_deg,
+            )
+            _replace_nan_density(edp)
+            fresh_build = True
 
-    if cfg.diagonal_boost_amplitude:
+    boosted = bool(cfg.diagonal_boost_amplitude)
+    if boosted:
         rng = np.random.default_rng(cfg.diagonal_boost_rng_seed)
         edp = apply_diagonal_boost(
             edp, cfg.diagonal_boost_amplitude,
@@ -100,9 +121,14 @@ def load_or_build_edp_samples(cfg: CycleConfig):
             taper_floor=cfg.diagonal_boost_taper_floor,
         )
 
-    if cfg.edp_samples_output_path is not None:
+    should_save = cfg.edp_samples_output_path is not None and (
+        not boosted or cfg.save_boosted_edp_samples
+    )
+    if should_save:
         Path(cfg.edp_samples_output_path).parent.mkdir(parents=True, exist_ok=True)
-        edp.saveNetCDF(cfg.edp_samples_output_path)
+        edp.saveNetCDF(cfg.edp_samples_output_path, encoding={edp.VAR_EDPS: {"zlib": True, "complevel": 4}})
+        if fresh_build and not boosted and cfg.reuse_cached_edp_samples:
+            edp_cache.register(cfg, cfg.edp_samples_output_path)
 
     return edp
 
