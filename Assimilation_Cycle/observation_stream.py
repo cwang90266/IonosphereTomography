@@ -48,27 +48,54 @@ def _load_or_compute_ro(cfg: CycleConfig) -> list[ObservationEntry]:
     if cfg.ro_observations_path is not None:
         return read_observations(cfg.ro_observations_path)
 
-    need_report = cfg.ro_observations_output_path is not None
-    result = prepare_ro_observations(
-        center_lat=cfg.center_lat, center_lon=cfg.center_lon, radius_km=cfg.radius_km,
-        start_time=cfg.start_time, end_time=cfg.end_time,
-        return_report=need_report,
-        **cfg.ro_kwargs,
+    # Mission selection (plan: "Adding COSMIC-2 as a second RO data
+    # source"): ro_kwargs remains specifically the piq source's kwargs,
+    # unchanged in name/shape/meaning; cosmic2_kwargs is its COSMIC-2
+    # sibling. Default ro_mission_sources="piq" reproduces today's only
+    # behavior exactly -- one call, piq kwargs, no mission kwarg surprises.
+    sources: list[tuple[str, dict]] = (
+        [("piq", cfg.ro_kwargs)] if cfg.ro_mission_sources == "piq" else
+        [("cosmic2", cfg.cosmic2_kwargs)] if cfg.ro_mission_sources == "cosmic2" else
+        [("piq", cfg.ro_kwargs), ("cosmic2", cfg.cosmic2_kwargs)]
     )
-    raw, report = result if need_report else (result, None)
-    entries = [ObservationEntry.from_dict(d, obs_type="RO") for d in raw]
+
+    need_report = cfg.ro_observations_output_path is not None
+    entries: list[ObservationEntry] = []
+    reports: list[dict] = []
+    roi_modes: list[str] = []
+    fraction_requireds: list[float | None] = []
+
+    for mission, kwargs in sources:
+        result = prepare_ro_observations(
+            center_lat=cfg.center_lat, center_lon=cfg.center_lon, radius_km=cfg.radius_km,
+            start_time=cfg.start_time, end_time=cfg.end_time,
+            return_report=need_report,
+            mission=mission,
+            **kwargs,
+        )
+        raw, report = result if need_report else (result, None)
+        entries.extend(ObservationEntry.from_dict(d, obs_type="RO") for d in raw)
+        if need_report:
+            reports.append(report)
+            roi_modes.append(kwargs.get("roi_mode", "full_los"))
+            fraction_requireds.append(kwargs.get("fraction_required"))
 
     if cfg.ro_observations_output_path is not None:
-        # alt_limit_km/alt_limit_mode come from the report, not straight
+        # alt_limit_km/alt_limit_mode come from the report(s), not straight
         # from cfg.ro_kwargs -- when alt_limit_km=None (the auto-derive-
         # per-occultation default), the report carries the representative
         # mean actually used, instead of silently saving no value at all.
+        # With more than one mission selected, the combined file's ROI
+        # metadata reflects the first (piq, when present) source's
+        # settings -- both missions share the same cycle-level ROI/time
+        # window by construction, so this is a display choice, not a
+        # behavior difference between missions.
         roi = build_roi_dict(
             cfg.center_lat, cfg.center_lon, cfg.radius_km,
-            cfg.ro_kwargs.get("roi_mode", "full_los"),
-            alt_limit_km=report.get("alt_limit_km_used_mean"),
-            alt_limit_mode=report.get("alt_limit_km_mode"),
-            fraction_required=cfg.ro_kwargs.get("fraction_required"),
+            roi_modes[0] if roi_modes else "full_los",
+            alt_limit_km=reports[0].get("alt_limit_km_used_mean") if reports else None,
+            alt_limit_mode=reports[0].get("alt_limit_km_mode") if reports else None,
+            fraction_required=fraction_requireds[0] if fraction_requireds else None,
         )
         write_observations(entries, cfg.ro_observations_output_path, roi=roi)
 

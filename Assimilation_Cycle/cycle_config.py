@@ -29,6 +29,7 @@ from typing import Literal
 import numpy as np
 
 ObsSource = Literal["RO", "IGS", "both"]
+RoMissionSource = Literal["piq", "cosmic2", "both"]
 _EARTH_RADIUS_KM = 6371.0
 
 
@@ -352,6 +353,20 @@ class CycleConfig:
     igs_kwargs: dict = field(default_factory=dict)
     """Source-specific pass-through to ``prepare_igs_observations`` (e.g.
     ``stations``, ``cache_dir``, ``local_obs_by_station``)."""
+
+    ro_mission_sources: RoMissionSource = "piq"
+    """Which RO mission(s) to pull observations from, when ``obs_sources``
+    includes RO. ``"piq"`` (default) reproduces today's only behavior
+    exactly -- PlanetiQ's own podTc2 products, read via ``ro_kwargs``.
+    ``"cosmic2"`` reads COSMIC-2 podTc2 products via ``cosmic2_kwargs``
+    instead. ``"both"`` reads both missions and merges their entries into
+    one observation set. ``ro_kwargs`` is unchanged in name/shape/meaning
+    by this field -- it remains specifically the piq source's kwargs."""
+    cosmic2_kwargs: dict = field(default_factory=dict)
+    """Pass-through to ``prepare_ro_observations`` for the COSMIC-2 RO
+    source (e.g. ``podtc_dir``), used only when ``ro_mission_sources`` is
+    ``"cosmic2"`` or ``"both"``. Same shape/role as ``ro_kwargs``, which
+    remains the piq source's kwargs."""
 
     # --- Precomputed-file mode (Section 4.9): None means compute fresh;
     # a path means load from there instead. The matching *_output_path
@@ -740,6 +755,10 @@ class CycleConfig:
             raise ValueError("altitude_grid must be 1-D")
         if self.obs_sources not in ("RO", "IGS", "both"):
             raise ValueError(f"obs_sources must be 'RO', 'IGS', or 'both', got {self.obs_sources!r}")
+        if self.ro_mission_sources not in ("piq", "cosmic2", "both"):
+            raise ValueError(
+                f"ro_mission_sources must be 'piq', 'cosmic2', or 'both', got {self.ro_mission_sources!r}"
+            )
         if not isinstance(self.additional_isr_file_paths, dict):
             raise ValueError("additional_isr_file_paths must be a dict of tag -> path")
         for tag in self.additional_isr_file_paths:

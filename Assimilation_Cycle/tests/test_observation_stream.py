@@ -412,3 +412,57 @@ class TestSourceSelection:
         assert len(igs_calls) == 1
         assert len(batches) == 1
         assert sorted(batches[0].obs_type.tolist()) == ["IGS", "RO"]
+
+
+class TestRoMissionSelection:
+    """ro_mission_sources (plan: 'Adding COSMIC-2 as a second RO data
+    source') -- default 'piq' must reproduce today's single-call behavior
+    exactly; 'cosmic2'/'both' route through cosmic2_kwargs as well."""
+
+    def _patch_ro(self, monkeypatch, calls):
+        def _ro(**kw):
+            calls.append(kw)
+            return [{
+                "tec": np.array([1.0]), "LEO": np.zeros((3, 1)), "GNSS": np.ones((3, 1)),
+                "date": pd.Timestamp("2025-11-18T10:00:00"),
+            }]
+
+        monkeypatch.setattr(observation_stream, "prepare_ro_observations", _ro)
+
+    def test_default_piq_makes_one_call_with_ro_kwargs(self, monkeypatch):
+        calls = []
+        self._patch_ro(monkeypatch, calls)
+        cfg = _make_cfg(obs_sources="RO", ro_kwargs={"podtc_dir": "/tmp/piq"})
+        observation_stream.assemble(cfg)
+        assert len(calls) == 1
+        assert calls[0]["mission"] == "piq"
+        assert calls[0]["podtc_dir"] == "/tmp/piq"
+
+    def test_cosmic2_only_uses_cosmic2_kwargs(self, monkeypatch):
+        calls = []
+        self._patch_ro(monkeypatch, calls)
+        cfg = _make_cfg(
+            obs_sources="RO", ro_mission_sources="cosmic2",
+            cosmic2_kwargs={"podtc_dir": "/tmp/cosmic2"},
+        )
+        observation_stream.assemble(cfg)
+        assert len(calls) == 1
+        assert calls[0]["mission"] == "cosmic2"
+        assert calls[0]["podtc_dir"] == "/tmp/cosmic2"
+
+    def test_both_missions_calls_prepare_twice_and_merges(self, monkeypatch):
+        calls = []
+        self._patch_ro(monkeypatch, calls)
+        cfg = _make_cfg(
+            obs_sources="RO", ro_mission_sources="both",
+            ro_kwargs={"podtc_dir": "/tmp/piq"},
+            cosmic2_kwargs={"podtc_dir": "/tmp/cosmic2"},
+        )
+        batches = observation_stream.assemble(cfg)
+        assert len(calls) == 2
+        assert {c["mission"] for c in calls} == {"piq", "cosmic2"}
+        assert sum(b.obs_type.size for b in batches) == 2
+
+    def test_invalid_ro_mission_sources_rejected(self):
+        with pytest.raises(ValueError):
+            _make_cfg(ro_mission_sources="bogus")

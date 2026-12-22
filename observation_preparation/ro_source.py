@@ -15,16 +15,34 @@ from .schema import ObservationEntry
 from .netcdf_io import write_observations
 from .diagnostics import plot_geolocation
 
-from TEC_model.podTc_file_processing import parse_podTc2_nc_file, rayTangent
+from TEC_model.podTc_file_processing import (
+    parse_podTc2_nc_file, parse_podTc2_nc_file_cosmic2, rayTangent,
+)
 from Abel_Inverter.lei_abel_inverter import run_abel_inversion
 
+# Per-mission RO parser + the lat/lon global-attribute names that carry the
+# tangent-point location at time of max TEC (plan: "Adding COSMIC-2 as a
+# second RO data source"). PlanetiQ's names include "_tangent"; COSMIC-2's
+# differently-named lat_tecmax/lon_tecmax were confirmed physically
+# equivalent by running the unmodified rayTangent on a real COSMIC-2 file
+# and matching its computed tangent point to these attributes exactly.
+_RO_PARSERS = {
+    "piq": parse_podTc2_nc_file,
+    "cosmic2": parse_podTc2_nc_file_cosmic2,
+}
+_RO_TANGENT_ATTRS = {
+    "piq": ("lat_tecmax_tangent", "lon_tecmax_tangent"),
+    "cosmic2": ("lat_tecmax", "lon_tecmax"),
+}
 
-def _read_ro_metadata(file_path: Path) -> dict[str, Any] | None:
+
+def _read_ro_metadata(file_path: Path, mission: str = "piq") -> dict[str, Any] | None:
     """Read only the netCDF attributes needed for spatial/time selection."""
     try:
+        lat_attr, lon_attr = _RO_TANGENT_ATTRS[mission]
         with netCDF4.Dataset(file_path, "r") as nc:
-            lat = float(nc.getncattr("lat_tecmax_tangent"))
-            lon = float(nc.getncattr("lon_tecmax_tangent"))
+            lat = float(nc.getncattr(lat_attr))
+            lon = float(nc.getncattr(lon_attr))
 
             year = int(nc.getncattr("year"))
             month = int(nc.getncattr("month"))
@@ -79,13 +97,14 @@ def _read_ro_metadata(file_path: Path) -> dict[str, Any] | None:
 def scan_ro_metadata(
     podtc_dir: str | Path,
     file_pattern: str = "*.0001_nc",
+    mission: str = "piq",
 ) -> pd.DataFrame:
     """Build a lightweight metadata table without parsing full RO files."""
     podtc_dir = Path(podtc_dir)
     rows = []
 
     for file_path in sorted(podtc_dir.glob(file_pattern)):
-        row = _read_ro_metadata(file_path)
+        row = _read_ro_metadata(file_path, mission=mission)
         if row is not None:
             rows.append(row)
 
@@ -422,6 +441,7 @@ def _build_clean_ro_entry(
     alt_limit_km: float | None = None,
     fraction_required: float = 1.0,
     los_num_segments: int = 200,
+    mission: str = "piq",
 ) -> tuple[dict | None, dict]:
     """
     Reproduce the RO clean-list preparation formerly inside process_group().
@@ -532,7 +552,11 @@ def _build_clean_ro_entry(
         "leo_id": leo_id,
         "prn_id": full_prn,
         "label": label,
-        "obs_source": "RO_podTc2",
+        # Preserves today's exact literal for the default/piq mission (no
+        # behavior change for existing string comparisons, e.g.
+        # receiver_sigma_table.match_receiver); other missions get a
+        # distinguishable tag for free.
+        "obs_source": "RO_podTc2" if mission == "piq" else f"RO_podTc2_{mission}",
         "date": pd.Timestamp(data.get("date")) if data.get("date") is not None else pd.NaT,
         "lat_tecmax_tangent": float(data.get("lat_tecmax_tangent", np.nan)),
         "lon_tecmax_tangent": float(data.get("lon_tecmax_tangent", np.nan)),
@@ -594,6 +618,7 @@ def prepare_ro_observations(
     return_report: bool = False,
     output_dir: str | Path | None = None,
     output_prefix: str = "ro_observations",
+    mission: str = "piq",
 ):
     """
     Prepare RO observations for tomography, with no KF/EKF/voxel dependency.
@@ -624,6 +649,13 @@ def prepare_ro_observations(
 
     Parameters
     ----------
+    mission : {"piq", "cosmic2"}, default "piq"
+        Which RO mission's podTc2 variant ``podtc_dir`` holds. Selects both
+        the low-level file parser (``parse_podTc2_nc_file`` vs
+        ``parse_podTc2_nc_file_cosmic2``) and the scan-stage metadata
+        attribute names (plan: "Adding COSMIC-2 as a second RO data
+        source"). Does not affect ``file_pattern``'s default, which is
+        shared across missions.
     roi_mode : {"full_los", "tangent_point"}, default "full_los"
         "tangent_point" (today's original behavior) keeps an occultation
         if its TEC-max tangent point is within radius_km -- a cheap,
@@ -672,6 +704,8 @@ def prepare_ro_observations(
     """
     if roi_mode not in {"full_los", "tangent_point"}:
         raise ValueError(f"roi_mode must be 'full_los' or 'tangent_point', got {roi_mode!r}.")
+    if mission not in _RO_PARSERS:
+        raise ValueError(f"mission must be one of {sorted(_RO_PARSERS)}, got {mission!r}.")
 
     podtc_dir = Path(podtc_dir)
     if not podtc_dir.is_dir():
@@ -679,7 +713,7 @@ def prepare_ro_observations(
 
     apply_geo_filter = roi_mode != "full_los"
 
-    metadata_all = scan_ro_metadata(podtc_dir, file_pattern=file_pattern)
+    metadata_all = scan_ro_metadata(podtc_dir, file_pattern=file_pattern, mission=mission)
     metadata_selected = filter_ro_metadata(
         metadata_all,
         center_lat=center_lat,
@@ -726,7 +760,7 @@ def prepare_ro_observations(
     for row in metadata_selected.itertuples(index=False):
         label = Path(row.full_path).name
         try:
-            data = parse_podTc2_nc_file(row.full_path)
+            data = _RO_PARSERS[mission](row.full_path)
         except Exception as exc:
             n_parser_reject += 1
             per_file.append({
@@ -764,6 +798,7 @@ def prepare_ro_observations(
             alt_limit_km=alt_limit_km,
             fraction_required=fraction_required,
             los_num_segments=los_num_segments,
+            mission=mission,
         )
         if entry is not None and include_abel:
             # IMPORTANT: Abel must use the full parsed podTc2 arc.  The clean
@@ -806,7 +841,7 @@ def prepare_ro_observations(
     )
 
     report = {
-        "source": "RO_podTc2",
+        "source": "RO_podTc2" if mission == "piq" else f"RO_podTc2_{mission}",
         "podtc_dir": str(podtc_dir),
         "n_files_scanned": int(len(metadata_all)),
         "n_files_after_roi_time_filter": n_after_roi_time_filter,
