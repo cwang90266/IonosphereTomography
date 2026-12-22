@@ -164,6 +164,45 @@ class TestAdditionalIonosondeFilePaths:
         assert reloaded.additional_ionosonde_file_paths == cfg.additional_ionosonde_file_paths
 
 
+class TestRoMissionSources:
+    """Adding COSMIC-2 as a second RO data source: ro_mission_sources
+    defaults to 'piq' (today's only behavior), same Literal+__post_init__
+    validation style as obs_sources. cosmic2_kwargs is ro_kwargs' sibling
+    for the COSMIC-2 source."""
+
+    def test_defaults_to_piq_only(self):
+        cfg = _make_cfg()
+        assert cfg.ro_mission_sources == "piq"
+        assert cfg.cosmic2_kwargs == {}
+
+    def test_accepts_cosmic2_and_both(self):
+        assert _make_cfg(ro_mission_sources="cosmic2").ro_mission_sources == "cosmic2"
+        assert _make_cfg(ro_mission_sources="both").ro_mission_sources == "both"
+
+    def test_invalid_value_rejected(self):
+        with pytest.raises(ValueError, match="ro_mission_sources"):
+            _make_cfg(ro_mission_sources="bogus")
+
+    def test_cosmic2_kwargs_is_independent_of_ro_kwargs(self):
+        cfg = _make_cfg(
+            ro_kwargs={"podtc_dir": "/tmp/piq"},
+            cosmic2_kwargs={"podtc_dir": "/tmp/cosmic2"},
+        )
+        assert cfg.ro_kwargs == {"podtc_dir": "/tmp/piq"}
+        assert cfg.cosmic2_kwargs == {"podtc_dir": "/tmp/cosmic2"}
+
+    def test_round_trips_through_json(self, tmp_path):
+        cfg = _make_cfg(
+            ro_mission_sources="both",
+            cosmic2_kwargs={"podtc_dir": "/tmp/cosmic2"},
+        )
+        path = tmp_path / "config.json"
+        cfg.to_json(path)
+        reloaded = CycleConfig.from_json(path)
+        assert reloaded.ro_mission_sources == "both"
+        assert reloaded.cosmic2_kwargs == {"podtc_dir": "/tmp/cosmic2"}
+
+
 class TestConfigSerialization:
     """2026-12-09 refactoring request: a single, comprehensive, saved
     parameter record per run -- CycleConfig.to_dict/to_json/from_dict/
