@@ -197,6 +197,151 @@ def parse_podTc2_nc_file(file_path):
 #
 
 
+def parse_podTc2_nc_file_cosmic2(file_path):
+    """Parses a COSMIC-2 (CDAAC) ``podTc2`` NetCDF file into the same dict
+    shape/keys :func:`parse_podTc2_nc_file` returns for PlanetiQ files, so
+    downstream code (``_build_clean_ro_entry``, ``run_abel_inversion``)
+    needs no mission branch.
+
+    A separate function from :func:`parse_podTc2_nc_file`, not a shared one
+    with optional-attribute patches -- COSMIC-2 files use different
+    variable/attribute names for several fields (confirmed by direct
+    inspection of a real example file, 2026-12):
+
+    - No ``lat_tecmax_tangent``/``lon_tecmax_tangent``/``slta_tecmax_tangent``
+      attributes exist. The physically equivalent quantities are
+      ``lat_tecmax``/``lon_tecmax``/``alt_tecmax`` -- confirmed equivalent
+      by running the *unmodified* ``rayTangent`` on a real COSMIC-2 file and
+      finding its computed tangent point matches these attributes exactly.
+    - ``TEC`` may be relative, not absolute: ``absolute_tec_indicator``
+      (1=absolute, 0=relative) says which, and when relative the file's own
+      documented correction is
+      ``Absolute TEC = relative TEC + leveling_offset + GNSS DCB + LEO DCB``
+      (``leveling_offset`` is a per-file scalar variable; the DCBs are the
+      same ``gpsdcb``/``leodcb`` global attributes PlanetiQ files also
+      carry). Applied here so every caller downstream can keep assuming
+      absolute TEC, exactly as today for PlanetiQ files.
+    - No ``obs1``/``obs2``/``mp_cal`` attributes/variables -- simply not
+      read; the current pipeline doesn't use them for assimilation.
+
+    ``elevation`` is COSMIC-2 degrees (PlanetiQ's is radians) -- stored
+    as-is since, like the PlanetiQ parser, nothing downstream currently
+    uses this field; not unit-converted so no code ever compares the two
+    missions' ``elevation`` directly without noticing the mismatch.
+    """
+    clean_podTc2 = True
+
+    with netCDF4.Dataset(file_path, 'r') as nc:
+        podTc2_data = {}
+
+        podTc2_data['time'] = nc.variables['time'][:]
+        podTc2_data['time'] = podTc2_data['time'] - podTc2_data['time'][0]
+        podTc2_data['elevation'] = nc.variables['elevation'][:]
+        podTc2_data['caL1_SNR'] = nc.variables['caL1_SNR'][:]
+        podTc2_data['pL2_SNR'] = nc.variables['pL2_SNR'][:]
+
+        podTc2_data['x_LEO'] = nc.variables['x_LEO'][:]
+        podTc2_data['x_GNSS'] = nc.variables['x_GPS'][:]
+        podTc2_data['y_LEO'] = nc.variables['y_LEO'][:]
+        podTc2_data['y_GNSS'] = nc.variables['y_GPS'][:]
+        podTc2_data['z_LEO'] = nc.variables['z_LEO'][:]
+        podTc2_data['z_GNSS'] = nc.variables['z_GPS'][:]
+
+        podTc2_data['LEO'] = np.array([podTc2_data['x_LEO'], podTc2_data['y_LEO'], podTc2_data['z_LEO']])
+        podTc2_data['GNSS'] = np.array([podTc2_data['x_GNSS'], podTc2_data['y_GNSS'], podTc2_data['z_GNSS']])
+
+        attr_list = [
+            'start_time', 'conid', 'prn_id', 'leo_id',
+            'lat_tecmax', 'lon_tecmax', 'alt_tecmax',
+            'leveling_err', 'leodcb_flag', 'leodcb', 'gpsdcb_flag', 'gpsdcb',
+            'year', 'month', 'day', 'hour', 'minute', 'second',
+        ]
+        for attr in attr_list:
+            podTc2_data[attr] = nc.getncattr(attr)
+
+        # Carried under the PlanetiQ-convention key names so nothing
+        # downstream needs to know which mission produced this dict.
+        podTc2_data['lat_tecmax_tangent'] = podTc2_data['lat_tecmax']
+        podTc2_data['lon_tecmax_tangent'] = podTc2_data['lon_tecmax']
+        podTc2_data['slta_tecmax_tangent'] = podTc2_data['alt_tecmax']
+
+        # Absolute-TEC correction (see docstring). absolute_tec_indicator
+        # and leveling_offset are both per-file in the one example seen,
+        # but read as arrays/variables since the format defines them that
+        # way -- indicator is per-record, leveling_offset a length-1
+        # variable on its own dummy dimension.
+        raw_tec = np.asarray(nc.variables['TEC'][:], dtype=float)
+        indicator = np.asarray(nc.variables['absolute_tec_indicator'][:])
+        leveling_offset = float(np.asarray(nc.variables['leveling_offset'][:]).reshape(-1)[0])
+        gpsdcb = float(podTc2_data['gpsdcb'])
+        leodcb = float(podTc2_data['leodcb'])
+        correction = leveling_offset + gpsdcb + leodcb
+        podTc2_data['TEC_podTc2'] = np.where(indicator == 1, raw_tec, raw_tec + correction)
+
+        date_str = f"{podTc2_data['year']}-{podTc2_data['month']:02d}-{podTc2_data['day']:02d} {podTc2_data['hour']:02d}:{podTc2_data['minute']:02d}:{int(podTc2_data['second']):02d}"
+        podTc2_data['date'] = pd.to_datetime(date_str)
+        local_time_offset = podTc2_data['lon_tecmax_tangent'] / 15.0
+        local_time = podTc2_data['date'] + pd.to_timedelta(local_time_offset, unit='h')
+        podTc2_data['local_time_hms'] = local_time.strftime('%H:%M:%S')
+        podTc2_data['DOY'] = podTc2_data['date'].dayofyear
+
+        if clean_podTc2:
+            if np.abs(podTc2_data['lat_tecmax_tangent']) > 90:
+                print(f"Invalid latitude ({podTc2_data['lat_tecmax_tangent']}) for TEC max tangent point. Skipping file.")
+                return None
+
+            tangent_point, p1, tangent_alt_raw = rayTangent(podTc2_data['LEO'], podTc2_data['GNSS'])
+            tangent_alt_km = tangent_alt_raw * 1e-3
+
+            dist_to_leo = np.linalg.norm(tangent_point - podTc2_data['LEO'], axis=0)
+
+            if np.max(tangent_alt_km) < 400:
+                print("Data not high enough. Skipping.")
+                return None
+
+            valid_alt_mask = (
+                (tangent_alt_km > 0) & (dist_to_leo > 5.0)
+            )
+
+            if not np.any(valid_alt_mask):
+                print("No valid descending tangent points found. Skipping.")
+                return None
+
+            tec_masked = podTc2_data['TEC_podTc2'][valid_alt_mask]
+            leo_masked = podTc2_data['LEO'][:, valid_alt_mask]
+            gnss_masked = podTc2_data['GNSS'][:, valid_alt_mask]
+            time_masked = podTc2_data['time'][valid_alt_mask]
+            snr_l1_masked = podTc2_data['caL1_SNR'][valid_alt_mask]
+            snr_l2_masked = podTc2_data['pL2_SNR'][valid_alt_mask]
+            tangent_alt_masked = tangent_alt_km[valid_alt_mask]
+
+            is_rising = tangent_alt_km[0] < tangent_alt_km[-1]
+
+            if is_rising:
+                podTc2_data['TEC_podTc2'] = np.flip(tec_masked)
+                podTc2_data['LEO'] = np.flip(leo_masked, axis=1)
+                podTc2_data['GNSS'] = np.flip(gnss_masked, axis=1)
+                podTc2_data['time'] = np.flip(time_masked)
+                podTc2_data['tangent_alt_km'] = np.flip(tangent_alt_masked)
+                podTc2_data['caL1_SNR'] = np.flip(snr_l1_masked)
+                podTc2_data['pL2_SNR'] = np.flip(snr_l2_masked)
+                podTc2_data['occ_type'] = 'setting'
+            else:
+                podTc2_data['TEC_podTc2'] = tec_masked
+                podTc2_data['LEO'] = leo_masked
+                podTc2_data['GNSS'] = gnss_masked
+                podTc2_data['time'] = time_masked
+                podTc2_data['caL1_SNR'] = snr_l1_masked
+                podTc2_data['pL2_SNR'] = snr_l2_masked
+                podTc2_data['tangent_alt_km'] = tangent_alt_masked
+                podTc2_data['occ_type'] = 'rising'
+
+    return podTc2_data
+#
+#
+#
+
+
 def get_last_processed(progress_file='last_processed.txt'):
     """Get the most recently processed file"""
     if not os.path.exists(progress_file):

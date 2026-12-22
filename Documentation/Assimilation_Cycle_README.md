@@ -796,7 +796,9 @@ confirmed the noise floor here is only ~2%):
 | field | meaning |
 |---|---|
 | `obs_sources` | `"RO"`, `"IGS"`, or `"both"` |
-| `ro_kwargs` | forwarded to `prepare_ro_observations` -- see the minimal example above for the keys you'll actually set |
+| `ro_kwargs` | forwarded to `prepare_ro_observations` for the piq RO mission -- see the minimal example above for the keys you'll actually set |
+| `ro_mission_sources` | `"piq"` (default), `"cosmic2"`, or `"both"` -- see Section 8.1.1 |
+| `cosmic2_kwargs` | `ro_kwargs`'s sibling for the COSMIC-2 RO mission, used when `ro_mission_sources` includes `"cosmic2"` |
 | `igs_kwargs` | forwarded to `prepare_igs_observations` -- same |
 
 `prepare_igs_observations` has no way to request a time window from the
@@ -1043,6 +1045,51 @@ every file in the directory, keeps the ones falling inside `start_time`/
 occultations with too few valid rays (`min_valid_rays`). No network
 access or credentials are needed -- this is a directory of files you
 already have.
+
+#### 8.1.1 RO mission selection: PlanetiQ ("piq") and COSMIC-2
+
+`cfg.ro_mission_sources` (`"piq"` | `"cosmic2"` | `"both"`, default
+`"piq"`) selects which RO mission(s) a cycle pulls from, the same way
+`obs_sources` selects between `RO`/`IGS`/`both`. `ro_kwargs` remains
+specifically the piq source's kwargs (unchanged in name/shape/meaning);
+`cosmic2_kwargs` is its COSMIC-2 sibling, same shape:
+
+```python
+CycleConfig(
+    ...,
+    obs_sources="RO",
+    ro_mission_sources="both",
+    ro_kwargs=dict(podtc_dir="/path/to/piq_podTc2_folder", roi_mode="tangent_point"),
+    cosmic2_kwargs=dict(podtc_dir="/path/to/cosmic2_podTc2_folder", roi_mode="tangent_point"),
+)
+```
+
+Each mission's files live in their own folder -- there is no filename
+-based auto-detection of mission, by design (COSMIC-2's podTc2 filenames
+are similar to but not confirmed interchangeable with piq's at scale).
+`"both"` calls `prepare_ro_observations` once per mission and merges the
+resulting entries before batching.
+
+COSMIC-2's `podTc2` files use different variable/attribute names for
+several fields than PlanetiQ's (different container format, no
+`lat_tecmax_tangent`-family attributes -- the physically equivalent
+`lat_tecmax`/`lon_tecmax`/`alt_tecmax` are used instead -- and a TEC
+value that may be relative rather than absolute, corrected here using
+the file's own documented `leveling_offset`/DCB formula before it's used
+downstream). A dedicated parser, `TEC_model.podTc_file_processing.
+parse_podTc2_nc_file_cosmic2`, handles this; the existing piq parser is
+untouched. Every RO observation's `obs_source` field records which
+mission produced it -- `"RO_podTc2"` for piq (preserving today's exact
+literal) or `"RO_podTc2_cosmic2"` for COSMIC-2 -- so per-mission
+diagnostics can key off it later with no further plumbing. See
+`Driver_Scripts/Examples/cosmic2_ro_smoke_test.py` for a runnable example
+against real files, and `observation_preparation/
+test_ro_cosmic2_source.py` for the parser-level tests, including a known
+limitation: the one real COSMIC-2 example file available during
+development is a short, high-altitude arc whose tangent point coincides
+with the LEO receiver itself for every sample, which the existing
+per-file QC (mirrored unchanged from piq's) correctly rejects -- not
+exercised against a deeper, lower-altitude real arc yet.
 
 ### 8.2 IGS (ground-based GNSS TEC)
 
