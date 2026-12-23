@@ -117,7 +117,7 @@ CENTER_SITE = "MIL"  # === Edit here ===  switch between MIL/TRO/SVL
 RUN_DATE_RANGE = ("2025-08-25", "2025-08-29")  # === Edit here ===
 
 # Observation ROI radius, also dynamic to run label and message
-ROI_RADIUS_KM = 2000.0  # === Edit here ===
+ROI_RADIUS_KM = 3000.0  # === Edit here ===
 
 # Diagonal covariance boost amplitude. Example 0.3 becomes "Op3Boost" in the label.
 BOOST_AMPLITUDE = 0.3  # === Edit here ===
@@ -300,6 +300,7 @@ LABEL_OF_EACH_RUN = (
     f"LOSfrac{AREA_FRACTION_TAG}_"
     f"PCAdisScale{PCA_DISCARD_TAG}_"
     f"{STYLES_TAG}"
+    f"_AddCOSMIC2"
 )
 
 # Keep the run message synchronized automatically with the generated label.
@@ -317,6 +318,30 @@ ISR_FILES = {
     "TRO": TRO_ISR_FILE,
     "SVL": SVL_ISR_FILE,
     "MIL": MIL_ISR_FILE,
+}
+
+# Optional ionosonde calibration overlay (CycleConfig.ionosonde_file_path):
+# an independent, different-instrument check on the primary ISR station's
+# own NmF2/hmF2, plotted as red dots on that station's ISR-comparison
+# plots (isr_comparison.load_ionosonde_dataset's schema: nmF2/hmF2/
+# time_utc + the same station_name/station_latitude/station_longitude
+# attrs as an ISR file). Paired with the *primary* active ISR station
+# only -- whichever ISR_FILES entry is first in TRO/SVL/MIL order among
+# those active for the current hour -- never with an
+# additional_isr_file_paths entry (CycleConfig.ionosonde_file_path has no
+# per-tag counterpart). Leave a site's entry as None (default) if you
+# have no ionosonde file for it; a missing/unset file is skipped with a
+# printed warning, never required.
+TRO_IONOSONDE_FILE = ("/home/pyxis/Test/2026-10-13_ionosphere_tomography/ionosonde/" +
+    "TROIonosonde_Ne_Oct1417_2025.nc") # === Edit here === e.g. ISR_DIR / "TROIONO....nc"
+SVL_IONOSONDE_FILE = None  # === Edit here ===
+MIL_IONOSONDE_FILE = ("/home/pyxis/Test/2026-10-13_ionosphere_tomography/ionosonde/" +
+    "MILIonosonde_Ne_Aug2530_2025.nc") # === Edit here === e.g. ISR_DIR / "MILIONO_Aug2530_2025.nc"
+
+IONOSONDE_FILES = {
+    "TRO": TRO_IONOSONDE_FILE,
+    "SVL": SVL_IONOSONDE_FILE,
+    "MIL": MIL_IONOSONDE_FILE,
 }
 
 # PCA_1D_10ex_ISR training artifacts.
