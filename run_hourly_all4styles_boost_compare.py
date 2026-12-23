@@ -106,7 +106,9 @@ import pandas as pd
 
 # Project / data paths. I made it to match the server branch you have, please check if they're correct
 REPO = Path("/home/knelson/src/IonosphereTomography")  # === Edit here ===
-RO_ROOT = Path("/home/pyxis/Test/2026-10-13_ionosphere_tomography/podTc2")  # === Edit here ===
+#RO_ROOT = Path("/home/pyxis/Test/2026-10-13_ionosphere_tomography/podTc2")  # === Edit here ===
+PIQ_ROOT = Path("/home/pyxis/Test/2026-10-13_ionosphere_tomography/podTc2/planetiq")  # == Edit here ==
+COSMIC2_ROOT = Path("/home/pyxis/Test/2026-10-13_ionosphere_tomography/podTc2/cosmic2")  # = Edit here ==
 ISR_DIR = Path("/home/pyxis/Test/2026-10-13_ionosphere_tomography/ISR_data")  # === Edit here ===
 OUTPUT_ROOT = Path("/mnt/tmp-sbem-ionosphere-tomography/tomography_output")  # === Edit here ===
 
@@ -265,6 +267,12 @@ def _styles_tag(styles: list[str]) -> str:
         "PCA_1D_10ex_ISR": "ISR",
         "PCA_3D_pow": "3Dp",
         "PCA_1D_pow": "1Dp",
+        "SPLINE": "SPL",
+        "SPLINE_Linear": "SPLlin",
+        "SPLINE_log10": "SPLlog",
+        "SPLINE_pow_1p1": "SPLp11",
+        "SPLINE_pow_2": "SPLp2",
+
     }
     unknown = [s for s in styles if s not in abbreviations]
     if unknown:
@@ -608,9 +616,14 @@ def validate_args(args: argparse.Namespace) -> datetime:
     return day
 
 
-def ro_day_dir(day: datetime) -> Path:
+#def ro_day_dir(day: datetime) -> Path:
+#    doy = day.timetuple().tm_yday
+#    return RO_ROOT / f"{day.year}.{doy:03d}"
+
+
+def mission_day_dir(root: Path, day: datetime) -> Path:
     doy = day.timetuple().tm_yday
-    return RO_ROOT / f"{day.year}.{doy:03d}"
+    return root / f"{day.year}.{doy:03d}"
 
 
 def hour_folder_name(start: datetime, end: datetime) -> str:
@@ -1098,14 +1111,9 @@ def make_precheck_cfg(
     start: datetime,
     end: datetime,
     ro_dir: Path,
+    ro_dir: Path,
     ro_output_path: Path,
 ) -> CycleConfig:
-    COSMIC2_ROOT=Path("/home/pyxis/Test/2026-10-13_ionosphere_tomography/podTc2/cosmic2") # = Edit here =
-
-    def cosmic2_day_dir(day: datetime) -> Path:
-        doy = day.timetuple().tm_yday
-        return COSMIC2_ROOT / f"{day.year}.{doy:03d}"   # only if COSMIC-2's archive uses the same
-
     ro_kwargs = dict(RO_KWARGS_TEMPLATE)
     ro_kwargs["podtc_dir"] = str(ro_dir)
     cosmic2_kwargs = dict(RO_KWARGS_TEMPLATE)
@@ -1681,11 +1689,17 @@ def main():
     # ISR validation files are loaded through the registry below.
     # Missing station files do not stop the run unless no available ISR lies
     # inside the selected ROI.
-    ro_dir = ro_day_dir(day)
-    if not ro_dir.is_dir():
+    piq_dir = mission_day_dir(PIQ_ROOT,day)
+    if not piq_dir.is_dir():
         raise FileNotFoundError(
-            f"RO day directory not found: {ro_dir}\n"
-            f"For {day:%Y-%m-%d}, expected YYYY.DDD = {ro_dir.name}"
+            f"PlanetiQ day directory not found: {piq_dir}\n"
+            f"For {day:%Y-%m-%d}, expected YYYY.DDD = {piq_dir.name}"
+        )
+    cosmic2_dir = mission_day_dir(COSMIC2_ROOT,day)
+    if not cosmic2_dir.is_dir():
+        raise FileNotFoundError(
+            f"PlanetiQ day directory not found: {cosmic2_dir}\n"
+            f"For {day:%Y-%m-%d}, expected YYYY.DDD = {cosmic2_dir.name}"
         )
 
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
