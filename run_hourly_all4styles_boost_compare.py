@@ -56,6 +56,7 @@ The default run compares the parameterization styles selected in DEFAULT_STYLES:
   - PCA_1D_10ex
   - PCA_1D_pow
   - PCA_1D_10ex_ISR
+  - SPLINE (variations)
 
 
 and, for every style, BOTH covariance conditions:
@@ -154,7 +155,7 @@ DEFAULT_STYLES = [
     #"PCA_3D_pow",
     #"PCA_1D_pow",
     "SPLINE_pow1p1",
-    "SPLINE_pow_2",
+    "SPLINE_pow2",
     
 ]  # === Edit here ===
 
@@ -270,8 +271,8 @@ def _styles_tag(styles: list[str]) -> str:
         "SPLINE": "SPL",
         "SPLINE_Linear": "SPLlin",
         "SPLINE_log10": "SPLlog",
-        "SPLINE_pow_1p1": "SPLp11",
-        "SPLINE_pow_2": "SPLp2",
+        "SPLINE_pow1p1": "SPLp11",
+        "SPLINE_pow2": "SPLp2",
 
     }
     unknown = [s for s in styles if s not in abbreviations]
@@ -368,6 +369,8 @@ ALL_STYLE_DISPLAY = {
     "PCA_1D_10ex_ISR": "TRO-ISR-trained PCA_1D_10ex_ISR",
     "PCA_3D_pow": "IRI-trained PCA_3D_pow",
     "PCA_1D_pow": "IRI-trained PCA_1D_pow",
+    "SPLINE_pow1p1": "Power Law Spline with alpha set to 1.1",
+    "SPLINE_pow2": "Power Law Spline with alpha set to 2",
 }
 
 # Base retaining thresholds before PCA_DISCARD_SCALE is applied.
@@ -1110,12 +1113,12 @@ class _NoArtifactRunContext:
 def make_precheck_cfg(
     start: datetime,
     end: datetime,
-    ro_dir: Path,
-    ro_dir: Path,
+    piq_dir: Path,
+    cosmic2_dir: Path,
     ro_output_path: Path,
 ) -> CycleConfig:
-    ro_kwargs = dict(RO_KWARGS_TEMPLATE)
-    ro_kwargs["podtc_dir"] = str(ro_dir)
+    piq_kwargs = dict(RO_KWARGS_TEMPLATE)
+    piq_kwargs["podtc_dir"] = str(piq_dir)
     cosmic2_kwargs = dict(RO_KWARGS_TEMPLATE)
     cosmic2_kwargs["podtc_dir"] = str(cosmic2_dir)
     return CycleConfig(
@@ -1130,7 +1133,7 @@ def make_precheck_cfg(
         obs_sigma=OBS_SIGMA_TECU,
         obs_sources="RO",
         ro_mission_sources="both", # "piq", "cosmic2", or "both"
-        ro_kwargs=ro_kwargs,
+        ro_kwargs=piq_kwargs,
         cosmic2_kwargs=cosmic2_kwargs,
         ro_observations_output_path=str(ro_output_path),
     )
@@ -1139,7 +1142,8 @@ def make_precheck_cfg(
 def make_run_cfg(
     start: datetime,
     end: datetime,
-    ro_dir: Path,
+    piq_dir: Path,
+    cosmic2_dir: Path,
     ro_observations_path: Path,
     output_dir: Path,
     label: str,
@@ -1151,14 +1155,8 @@ def make_run_cfg(
     active_hour_isr_files: dict[str, Path],
     base_edp_samples_path: Path | None = None,
 ) -> CycleConfig:
-    COSMIC2_ROOT=Path("/home/pyxis/Test/2026-10-13_ionosphere_tomography/podTc2/cosmic2") # = Edit here =
-
-    def cosmic2_day_dir(day: datetime) -> Path:
-        doy = day.timetuple().tm_yday
-        return COSMIC2_ROOT / f"{day.year}.{doy:03d}"   # only if COSMIC-2's archive uses the same
-
-    ro_kwargs = dict(RO_KWARGS_TEMPLATE)
-    ro_kwargs["podtc_dir"] = str(ro_dir)
+    piq_kwargs = dict(RO_KWARGS_TEMPLATE)
+    piq_kwargs["podtc_dir"] = str(piq_dir)
     cosmic2_kwargs = dict(RO_KWARGS_TEMPLATE)
     cosmic2_kwargs["podtc_dir"] = str(cosmic2_dir)
 
@@ -1208,7 +1206,7 @@ def make_run_cfg(
         analysis_rng_seed=ANALYSIS_RNG_SEED,
         obs_sources="RO",
         ro_mission_sources="both", # "piq", "cosmic2", or "both"
-        ro_kwargs=ro_kwargs,
+        ro_kwargs=piq_kwargs,
         cosmic2_kwargs=cosmic2_kwargs,
         # Reuse the exact accepted/QC'd RO set from the precheck.
         ro_observations_path=str(ro_observations_path),
@@ -1698,7 +1696,7 @@ def main():
     cosmic2_dir = mission_day_dir(COSMIC2_ROOT,day)
     if not cosmic2_dir.is_dir():
         raise FileNotFoundError(
-            f"PlanetiQ day directory not found: {cosmic2_dir}\n"
+            f"COSMIC-2 day directory not found: {cosmic2_dir}\n"
             f"For {day:%Y-%m-%d}, expected YYYY.DDD = {cosmic2_dir.name}"
         )
 
@@ -1804,7 +1802,7 @@ def main():
             # Precheck in a temporary directory so skipped hours leave no folder/files.
             with tempfile.TemporaryDirectory(prefix="ro_precheck_") as pre_tmp:
                 precomputed_ro_tmp = Path(pre_tmp) / "accepted_ro_observations.nc"
-                pre_cfg = make_precheck_cfg(start, end, ro_dir, precomputed_ro_tmp)
+                pre_cfg = make_precheck_cfg(start, end, piq_dir, cosmic2_dir, precomputed_ro_tmp)
                 pre_batches = observation_stream.assemble(pre_cfg)
                 ro_entries = unique_ro_entries(pre_batches)
                 n_ro = len(ro_entries)
@@ -1967,7 +1965,8 @@ def main():
                 cfg = make_run_cfg(
                     start,
                     end,
-                    ro_dir,
+                    piq_dir,
+                    cosmic2_dir,
                     precomputed_ro,
                     condition_dir,
                     label,
