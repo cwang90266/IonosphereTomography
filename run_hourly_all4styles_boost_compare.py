@@ -1075,8 +1075,16 @@ def make_precheck_cfg(
     ro_dir: Path,
     ro_output_path: Path,
 ) -> CycleConfig:
+    COSMIC2_ROOT=Path("/home/pyxis/Test/2026-10-13_ionosphere_tomography/podTc2/cosmic2") # = Edit here =
+
+    def cosmic2_day_dir(day: datetime) -> Path:
+        doy = day.timetuple().tm_yday
+        return COSMIC2_ROOT / f"{day.year}.{doy:03d}"   # only if COSMIC-2's archive uses the same
+
     ro_kwargs = dict(RO_KWARGS_TEMPLATE)
     ro_kwargs["podtc_dir"] = str(ro_dir)
+    cosmic2_kwargs = dict(RO_KWARGS_TEMPLATE)
+    cosmic2_kwargs["podtc_dir"] = str(cosmic2_dir)
     return CycleConfig(
         start_time=start.isoformat(),
         end_time=end.isoformat(),
@@ -1088,7 +1096,9 @@ def make_precheck_cfg(
         max_tec_per_batch=MAX_TEC_PER_BATCH,
         obs_sigma=OBS_SIGMA_TECU,
         obs_sources="RO",
+        ro_mission_sources="both", # "piq", "cosmic2", or "both"
         ro_kwargs=ro_kwargs,
+        cosmic2_kwargs=cosmic2_kwargs
         ro_observations_output_path=str(ro_output_path),
     )
 
@@ -1108,8 +1118,16 @@ def make_run_cfg(
     active_hour_isr_files: dict[str, Path],
     base_edp_samples_path: Path | None = None,
 ) -> CycleConfig:
+    COSMIC2_ROOT=Path("/home/pyxis/Test/2026-10-13_ionosphere_tomography/podTc2/cosmic2") # = Edit here =
+
+    def cosmic2_day_dir(day: datetime) -> Path:
+        doy = day.timetuple().tm_yday
+        return COSMIC2_ROOT / f"{day.year}.{doy:03d}"   # only if COSMIC-2's archive uses the same
+
     ro_kwargs = dict(RO_KWARGS_TEMPLATE)
     ro_kwargs["podtc_dir"] = str(ro_dir)
+    cosmic2_kwargs = dict(RO_KWARGS_TEMPLATE)
+    cosmic2_kwargs["podtc_dir"] = str(cosmic2_dir)
 
     # no_boost: build a fresh IRI2020 ensemble for this hour.
     # boosted : reuse the exact saved no-boost IRI ensemble for a controlled A/B
@@ -1156,7 +1174,9 @@ def make_run_cfg(
         obs_sigma=OBS_SIGMA_TECU,
         analysis_rng_seed=ANALYSIS_RNG_SEED,
         obs_sources="RO",
+        ro_mission_sources="both", # "piq", "cosmic2", or "both"
         ro_kwargs=ro_kwargs,
+        cosmic2_kwargs=cosmic2_kwargs
         # Reuse the exact accepted/QC'd RO set from the precheck.
         ro_observations_path=str(ro_observations_path),
         # Run package ISR comparison only for stations that are both inside
