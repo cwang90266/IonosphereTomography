@@ -17,6 +17,14 @@ An extractor is a module defining:
                      declares them in TABLES = {<detail table>: (description, {column: (unit, description)})};
                      skip decisions and status use the primary table NAME.
 
+Optional, for extractors whose hour splits into independent parts (e.g. s11b, one part per condition and style):
+
+    units(ctx)              -> list of picklable part keys (may raise Unavailable)
+    extract_unit(ctx, unit) -> the output of extract() restricted to that part
+    With ``extract --workers N`` (N > 1) each part runs as its own task; the parts' outputs are concatenated in
+    order, and an error (else an Unavailable) in any part becomes the hour's status. extract(ctx) must give the
+    same rows as running all parts in order (it is used with --workers 1).
+
 The driver adds the key (run_label, hour) and bookkeeping columns (store.parquet_store.META).
 """
 from __future__ import annotations
