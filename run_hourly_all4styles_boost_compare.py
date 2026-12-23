@@ -1123,7 +1123,7 @@ def make_precheck_cfg(
         obs_sources="RO",
         ro_mission_sources="both", # "piq", "cosmic2", or "both"
         ro_kwargs=ro_kwargs,
-        cosmic2_kwargs=cosmic2_kwargs
+        cosmic2_kwargs=cosmic2_kwargs,
         ro_observations_output_path=str(ro_output_path),
     )
 
@@ -1201,7 +1201,7 @@ def make_run_cfg(
         obs_sources="RO",
         ro_mission_sources="both", # "piq", "cosmic2", or "both"
         ro_kwargs=ro_kwargs,
-        cosmic2_kwargs=cosmic2_kwargs
+        cosmic2_kwargs=cosmic2_kwargs,
         # Reuse the exact accepted/QC'd RO set from the precheck.
         ro_observations_path=str(ro_observations_path),
         # Run package ISR comparison only for stations that are both inside
