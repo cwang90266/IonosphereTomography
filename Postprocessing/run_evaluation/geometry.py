@@ -441,6 +441,19 @@ class HourGeometry:
             return self._ops["all"]
         return self._ops["all"][np.where(self.rays.is_ro)[0]]
 
+    def save_operator(self, path) -> bool:
+        """Write the built operator (if any) for another process of the same hour (parallel extract)."""
+        if "all" not in self._ops:
+            return False
+        import scipy.sparse as sp
+        sp.save_npz(path, self._ops["all"].tocsr(), compressed=False)
+        return True
+
+    def load_operator(self, path) -> None:
+        """Use an operator written by save_operator instead of building it again."""
+        import scipy.sparse as sp
+        self._ops["all"] = sp.load_npz(path)
+
     @cached_property
     def centre(self) -> tuple[float, float]:
         roi = self.rays.roi

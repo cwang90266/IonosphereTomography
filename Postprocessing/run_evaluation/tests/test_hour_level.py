@@ -441,3 +441,16 @@ def test_fast_triangle_finder_matches_original():
     t1, b1 = find_containing_triangles(q, lonlat, tri, return_bary=True)
     t2, b2 = G.fast_find_containing_triangles(q, lonlat, tri, return_bary=True)
     assert (t1 == t2).all() and np.array_equal(b1, b2) and (t1 < 0).any() and (t1 >= 0).any()
+
+
+def test_operator_handoff(hour, tmp_path):
+    """Parallel extract: the operator built by an hour's task is saved and loaded by its parts unchanged."""
+    a = ctx_for(hour)
+    H = a.geometry.operator("all")
+    p = tmp_path / "op.npz"
+    assert a.geometry.save_operator(p)
+    b = ctx_for(hour)
+    assert not b.geometry.save_operator(tmp_path / "none.npz")        # nothing built yet
+    b.geometry.load_operator(p)
+    assert (abs(b.geometry.operator("all") - H)).max() == 0
+    assert (b.geometry.operator("ro") != a.geometry.operator("ro")).nnz == 0
