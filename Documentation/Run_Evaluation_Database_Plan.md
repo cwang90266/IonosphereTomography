@@ -140,6 +140,12 @@ Two changes from the current CSV store:
   * No file locking, and nothing is rewritten, so a crash cannot corrupt earlier results.
   * Only one `extract` session writes to a database at a time, enforced by a lock file (Section 4.6.4).
     The format itself would allow concurrent writers; the lock keeps operations simple.
+  * Parallel work happens inside one session (added 2026-12-22): `extract --workers N` (default 10) computes N
+    hours at a time in spawned worker processes, which return their rows to the main process; only the main
+    process writes. Extractors that declare `units(ctx)` / `extract_unit(ctx, unit)` (S11b: one part per
+    condition and style) are split into one task per part, and the parts of an hour are merged into the same
+    rows as a sequential run (an error in any part makes the hour `error`). Each worker's BLAS threads are
+    limited to CPUs / N.
   * Part files are typed and compressed, and are read as one table, for example with DuckDB
     `read_parquet('<store>/peaks/*.parquet')` or with pandas.
   * The latest row per key (by `extracted_utc`) wins.

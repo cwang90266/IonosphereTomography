@@ -37,7 +37,7 @@ from .config import params as P  # noqa: E402
 from .config.registry import load_registry_files  # noqa: E402
 from .config.validation import check_files, load_validation_file, with_hashes  # noqa: E402
 from .config.registry import dump_yaml  # noqa: E402
-from .engine import (Database, compact, derive_validation, extract, import_npz, inventory, mark_archived,  # noqa: E402
+from .engine import (DEFAULT_WORKERS, Database, compact, derive_validation, extract, import_npz, inventory, mark_archived,  # noqa: E402
                      plan, registry_check, report, table, to_archive, validation_tables, verify_archive,
                      verify_postproc)
 from .extractors import ALL  # noqa: E402
@@ -220,7 +220,7 @@ def cmd_extract(a):
     db = Database.open(a.store)
     _store_mode(a, db)
     counts = extract(db, a.results_root, a.extractors, a.runs, a.hours, a.force, a.retry_failed,
-                     a.flush_every, a.verbose, a.break_stale_lock)
+                     a.flush_every, a.verbose, a.break_stale_lock, workers=a.workers, threads=a.threads)
     print("[extract] done: " + "; ".join(f"{k} {v}" for k, v in counts.items()))
 
 
@@ -353,6 +353,11 @@ def main(argv=None):
     s = add("extract", cmd_extract)
     selection(s)
     s.add_argument("--flush-every", type=int, default=5, help="write results to disk every N hours")
+    s.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
+                   help=f"hours computed at the same time, in separate processes (default {DEFAULT_WORKERS}; "
+                        "1 = one hour at a time in this process). Each needs about 3.5 GB at its peak")
+    s.add_argument("--threads", type=int, default=None,
+                   help="numerical-library threads per worker (default: number of CPUs / workers)")
     s.add_argument("--verbose", action="store_true")
     s.add_argument("--break-stale-lock", action="store_true")
     s = add("report", cmd_report)

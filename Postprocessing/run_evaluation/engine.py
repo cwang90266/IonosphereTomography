@@ -166,9 +166,170 @@ def plan(db: Database, roots, extractors=None, runs=None, hours=None, force=Fals
 
 
 # ---- extraction ------------------------------------------------------------------------------
+# ---- extraction ---------------------------------------------------------------------------------
+DEFAULT_WORKERS = 10            # command-line default of `extract --workers`
+THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+               "NUMEXPR_NUM_THREADS")
+
+
+def _call(fn, verbose=False) -> tuple[str, object]:
+    """Run one extractor call: ('ok', output) | ('unavailable', message) | ('error', message)."""
+    try:
+        return "ok", fn()
+    except Unavailable as exc:
+        return "unavailable", str(exc)[:500]
+    except Exception as exc:                                   # recorded; the session goes on
+        if verbose:
+            traceback.print_exc()
+        return "error", f"{type(exc).__name__}: {exc}"[:500]
+
+
+def _rows(name: str, meta: dict, outcome, vids: str) -> tuple[str, dict]:
+    """(status, {table: rows}) of one (hour, extractor) from its outcome."""
+    kind, out = outcome
+    extra = {}
+    if kind == "ok":
+        if isinstance(out, dict):                    # several tables: primary NAME + detail tables
+            extra = {t: rs for t, rs in out.items() if t != name}
+            out = out.get(name, [])
+        status = "ok" if out else "empty"
+        rows = [dict(meta, status="ok", error="", **r) for r in out] or \
+               [dict(meta, status="empty", error="extractor returned no rows")]
+    else:
+        status, rows = kind, [dict(meta, status=kind, error=out)]
+    for r in rows:
+        r["validation_ids"] = vids
+    tables = {name: rows}
+    for t, rs in extra.items():
+        tables.setdefault(t, []).extend(dict(meta, status="ok", error="", validation_ids=vids, **r) for r in rs)
+    return status, tables
+
+
+def _merge_units(name: str, outcomes: list) -> tuple[str, object]:
+    """One outcome from the outcomes of an hour's parts: the first error, else the first 'unavailable', else
+    the concatenated rows (as the sequential extract would have produced them)."""
+    for kind in ("error", "unavailable"):
+        hit = next((o for o in outcomes if o[0] == kind), None)
+        if hit:
+            return hit
+    merged = {name: []}
+    for _, out in outcomes:
+        for t, rs in (out if isinstance(out, dict) else {name: out}).items():
+            merged.setdefault(t, []).extend(rs)
+    return "ok", merged
+
+
+def _process_hour(h: Path, shared: Shared, mods: list, done_h: dict, meta0: dict, force: bool,
+                  retry_failed: bool, verbose: bool, log, tag: str, split: bool, scratch=None) -> dict:
+    """Run the extractors (in order) on one hour folder. Returns {tables, counts, pending}; with ``split``,
+    extractors that declare ``units(ctx)`` are not computed here: their parts are returned in ``pending`` for
+    the parallel driver."""
+    ctx = HourContext(h, shared)
+    tables, counts, pending = {}, {}, []
+    for m in mods:
+        sig = ctx.signature_for(m)
+        act = decide(done_h.get(m.NAME), shared.versions[m.NAME], sig, force, retry_failed)
+        if act.startswith("skip"):
+            continue
+        t0 = time.time()
+        meta = dict(run_label=ctx.run_label, hour=ctx.hour, extractor=m.NAME, extractor_version=shared.versions[m.NAME],
+                    input_signature=sig, extracted_utc=utc_now(), **meta0)
+        if split and hasattr(m, "units"):
+            outcome = _call(lambda: m.units(ctx), verbose)
+            if outcome[0] == "ok" and outcome[1]:
+                op = None
+                if scratch is not None and "geometry" in ctx.__dict__:     # hand the built operator to the parts
+                    op = Path(scratch) / f"{ctx.run_label}__{ctx.hour}__{m.NAME}.npz"
+                    if not ctx.geometry.save_operator(op):
+                        op = None
+                pending.append(dict(extractor=m.NAME, meta=meta, act=act, units=list(outcome[1]),
+                                    vids=sorted(ctx.used_validation), t0=t0, operator=op and str(op)))
+                continue
+            if outcome[0] == "ok":                   # no parts: the extractor itself decides (e.g. Unavailable)
+                outcome = _call(lambda: m.extract(ctx), verbose)
+        else:
+            outcome = _call(lambda: m.extract(ctx), verbose)
+        status, rows = _rows(m.NAME, meta, outcome, ",".join(sorted(ctx.used_validation)))
+        for t, rs in rows.items():
+            tables.setdefault(t, []).extend(rs)
+        counts[(m.NAME, status)] = counts.get((m.NAME, status), 0) + 1
+        log(f"[extract] {tag} {ctx.run_label}/{ctx.hour} {m.NAME}: {status} [{act.split(':')[1]}], "
+            f"{len(rows[m.NAME])} rows, {time.time() - t0:.0f}s")
+    return dict(tables=tables, counts=counts, pending=pending)
+
+
+# worker processes (spawned; see extract)
+_WORKER: dict = {}
+
+
+def _limit_threads(n: int) -> None:
+    try:
+        from threadpoolctl import threadpool_limits
+        _WORKER["threadpool_limits"] = threadpool_limits(n)
+    except ImportError:                              # the environment variables set by the parent still apply
+        pass
+
+
+def _worker_init(shared_kwargs: dict, mod_paths: list[str], threads: int) -> None:
+    import importlib
+    import signal
+    import threading
+    signal.signal(signal.SIGINT, signal.SIG_IGN)     # Ctrl-C is handled by the main process
+    parent = os.getppid()
+
+    def watchdog():                                  # exit when the main process is gone (killed, crashed)
+        while True:
+            time.sleep(5)
+            if os.getppid() != parent:
+                os._exit(1)
+    threading.Thread(target=watchdog, daemon=True).start()
+    _limit_threads(threads)
+    _WORKER["shared"] = Shared(**shared_kwargs)
+    def resolve(path):                               # a module, or a module object held by its parent module
+        try:
+            return importlib.import_module(path)
+        except ModuleNotFoundError:
+            parent, attr = path.rsplit(".", 1)
+            return getattr(importlib.import_module(parent), attr)
+    mods = [resolve(p) for p in mod_paths]
+    _WORKER["mods"] = mods
+    _WORKER["by_name"] = {m.NAME: m for m in mods}
+
+
+def _worker_hour(h, done_h, meta0, force, retry_failed, verbose, tag, scratch):
+    lines = []
+    out = _process_hour(h, _WORKER["shared"], _WORKER["mods"], done_h, meta0, force, retry_failed, verbose,
+                        lines.append, tag, split=True, scratch=scratch)
+    out["log"] = lines
+    return out
+
+
+def _worker_unit(h, name, unit, verbose, operator=None):
+    # the worker keeps the context of its last hour, so further parts of that hour reuse what is cached on it;
+    # the observation operator built by the hour's task is loaded instead of built again
+    if _WORKER.get("ctx_hour") != h:
+        _WORKER["ctx"], _WORKER["ctx_hour"] = HourContext(h, _WORKER["shared"]), h
+        if operator and Path(operator).exists():
+            _WORKER["ctx"].geometry.load_operator(operator)
+    ctx = _WORKER["ctx"]
+    m = _WORKER["by_name"][name]
+    t0 = time.time()
+    outcome = _call(lambda: m.extract_unit(ctx, unit), verbose)
+    return outcome, sorted(ctx.used_validation), time.time() - t0
+
+
+def threads_per_worker(workers: int) -> int:
+    return max(1, (os.cpu_count() or 1) // max(1, workers))
+
+
 def extract(db: Database, roots, extractors=None, runs=None, hours=None, force=False, retry_failed=False,
-            flush_every: int = 5, verbose=False, break_stale_lock=False, log=print) -> dict:
-    """Process the staged hour folders; returns {extractor: {status: count}}."""
+            flush_every: int = 5, verbose=False, break_stale_lock=False, log=print, workers: int = 1,
+            threads: int | None = None) -> dict:
+    """Process the staged hour folders; returns {extractor: {status: count}}.
+
+    ``workers`` > 1 computes that many hours at a time in separate processes; extractors with parts
+    (``units``/``extract_unit``, e.g. s11b) are also split into one task per part. Only this process writes to
+    the database. ``threads`` = numerical-library threads per worker (default: CPUs / workers)."""
     problems = check_files(db.validation)
     if problems:
         raise RuntimeError("validation data do not match the database's validation list:\n  " + "\n  ".join(problems))
@@ -176,17 +337,24 @@ def extract(db: Database, roots, extractors=None, runs=None, hours=None, force=F
     mods = extractor_modules(extractors)
     versions = {m.NAME: version_key(m, params, validation) for m in mods}
     commit = code_commit()
-    host = socket.gethostname()
-    shared = Shared(params=params, registry=registry, validation=validation, store_root=db.root,
-                    code_commit=commit, params_hash=db.params_hash, versions=versions)
+    meta0 = dict(params_hash=db.params_hash, code_commit=commit, session_id=db.session_id,
+                 host=socket.gethostname())
+    shared_kwargs = dict(params=params, registry=registry, validation=validation, store_root=db.root,
+                         code_commit=commit, params_hash=db.params_hash, versions=versions)
     counts = {m.NAME: {} for m in mods}
-    buffers = {m.NAME: [] for m in mods}
+    buffers: dict[str, list] = {m.NAME: [] for m in mods}
 
     def flush():
         for name, rows in buffers.items():
             if rows:
                 db.tables.append(name, rows, db.session_id)
                 rows.clear()
+
+    def absorb(tables: dict, cnt: dict):
+        for t, rs in tables.items():
+            buffers.setdefault(t, []).extend(rs)
+        for (name, status), n in cnt.items():
+            counts[name][status] = counts[name].get(status, 0) + n
 
     with db.lock("extract", break_stale_lock):
         act = derive_validation(db, log=log, _locked=True)        # validation products first, if stale
@@ -202,53 +370,120 @@ def extract(db: Database, roots, extractors=None, runs=None, hours=None, force=F
                 f"(configuration will be parsed from the folder name): {unregistered}")
         log(f"[extract] session {db.session_id}; {len(todo)} hour folders staged; extractors: "
             + ", ".join(f"{n} {v}" for n, v in versions.items()))
+
+        def done_h(h: Path) -> dict:
+            key = (h.parent.name, h.name)
+            return {n: d[key] for n, d in done.items() if key in d}
+
         try:
-            for i, h in enumerate(todo, 1):
-                ctx = HourContext(h, shared)
-                for m in mods:
-                    act = decide(done[m.NAME].get((ctx.run_label, ctx.hour)), versions[m.NAME],
-                                 ctx.signature_for(m), force, retry_failed)
-                    if act.startswith("skip"):
-                        continue
-                    t0 = time.time()
-                    meta = dict(run_label=ctx.run_label, hour=ctx.hour, extractor=m.NAME,
-                                extractor_version=versions[m.NAME], params_hash=db.params_hash,
-                                input_signature=ctx.signature_for(m), code_commit=commit,
-                                extracted_utc=utc_now(), session_id=db.session_id, host=host)
-                    extra = {}
-                    try:
-                        out = m.extract(ctx)
-                        if isinstance(out, dict):           # several tables: primary NAME + detail tables
-                            extra = {t: rs for t, rs in out.items() if t != m.NAME}
-                            out = out.get(m.NAME, [])
-                        status = "ok" if out else "empty"
-                        rows = [dict(meta, status="ok", error="", **r) for r in out] or \
-                               [dict(meta, status="empty", error="extractor returned no rows")]
-                    except Unavailable as exc:
-                        status, rows = "unavailable", [dict(meta, status="unavailable", error=str(exc)[:500])]
-                    except Exception as exc:                                   # recorded; the session goes on
-                        status = "error"
-                        rows = [dict(meta, status="error", error=f"{type(exc).__name__}: {exc}"[:500])]
-                        if verbose:
-                            traceback.print_exc()
-                    vids = ",".join(sorted(ctx.used_validation))
-                    for r in rows:
-                        r["validation_ids"] = vids
-                    buffers[m.NAME].extend(rows)
-                    for t, rs in extra.items():
-                        buffers.setdefault(t, []).extend(
-                            dict(meta, status="ok", error="", validation_ids=vids, **r) for r in rs)
-                    counts[m.NAME][status] = counts[m.NAME].get(status, 0) + 1
-                    log(f"[extract] ({i}/{len(todo)}) {ctx.run_label}/{ctx.hour} {m.NAME}: {status} "
-                        f"[{act.split(':')[1]}], {len(rows)} rows, {time.time() - t0:.0f}s")
-                if i % flush_every == 0:
-                    flush()
+            if workers <= 1 or not todo:
+                shared = Shared(**shared_kwargs)
+                for i, h in enumerate(todo, 1):
+                    out = _process_hour(h, shared, mods, done_h(h), meta0, force, retry_failed, verbose, log,
+                                        f"({i}/{len(todo)})", split=False)
+                    absorb(out["tables"], out["counts"])
+                    if i % flush_every == 0:
+                        flush()
+            else:
+                _extract_parallel(todo, mods, shared_kwargs, done_h, meta0, force, retry_failed, verbose, log,
+                                  workers, threads or threads_per_worker(workers), absorb, flush, flush_every)
         finally:
             flush()                    # also on interruption: finished hours are kept
     return counts
 
 
-# ---- reporting -------------------------------------------------------------------------------
+def _extract_parallel(todo, mods, shared_kwargs, done_h, meta0, force, retry_failed, verbose, log, workers,
+                      threads, absorb, flush, flush_every) -> None:
+    import multiprocessing as mp
+    from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+    from concurrent.futures.process import BrokenProcessPool
+
+    log(f"[extract] {workers} worker processes, {threads} numerical thread(s) each")
+    saved = {v: os.environ.get(v) for v in THREAD_VARS}
+    os.environ.update({v: str(threads) for v in THREAD_VARS})      # inherited by the spawned workers
+    # spawn (not fork): workers start clean, without the parent's threads or open files
+    ex = ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"), initializer=_worker_init,
+                             initargs=(shared_kwargs, [m.__name__ for m in mods], threads))
+    import shutil
+    import signal
+    import tempfile
+
+    def stop(signum, frame):                   # kill / closed terminal: stop like Ctrl-C (keep finished hours)
+        raise KeyboardInterrupt(f"signal {signum}")
+    handled = [sg for sg in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGHUP", None)) if sg is not None]
+    old_handlers = {sg: signal.signal(sg, stop) for sg in handled}
+    from .store.lock import _pid_alive
+    for d in Path(tempfile.gettempdir()).glob("run_eval_extract_*_*"):     # left by a killed session
+        pid = d.name.split("_")[3]
+        if pid.isdigit() and not _pid_alive(int(pid)):
+            shutil.rmtree(d, ignore_errors=True)
+    # operators handed from an hour to its parts
+    scratch = tempfile.mkdtemp(prefix=f"run_eval_extract_{os.getpid()}_")
+    n = len(todo)
+    futs: dict = {}
+    parts: dict = {}                       # (hour path, extractor) -> pending parts and their outcomes
+    finished = 0
+    try:
+        for i, h in enumerate(todo, 1):
+            futs[ex.submit(_worker_hour, h, done_h(h), meta0, force, retry_failed, verbose, f"({i}/{n})",
+                           scratch)] = ("hour", h)
+        while futs:
+            ready, _ = wait(futs, return_when=FIRST_COMPLETED)
+            for f in ready:
+                kind, *info = futs.pop(f)
+                if kind == "hour":
+                    h = info[0]
+                    out = f.result()
+                    for line in out["log"]:
+                        log(line)
+                    absorb(out["tables"], out["counts"])
+                    for p in out["pending"]:
+                        key = (h, p["extractor"])
+                        parts[key] = dict(p, outcomes=[None] * len(p["units"]), left=len(p["units"]),
+                                          vids=set(p["vids"]))
+                        for j, u in enumerate(p["units"]):
+                            futs[ex.submit(_worker_unit, h, p["extractor"], u, verbose,
+                                           p["operator"])] = ("unit", key, j)
+                else:
+                    key, j = info
+                    outcome, vids, _ = f.result()
+                    p = parts[key]
+                    p["outcomes"][j] = outcome
+                    p["vids"].update(vids)
+                    p["left"] -= 1
+                    if p["left"] == 0:
+                        del parts[key]
+                        if p["operator"]:
+                            Path(p["operator"]).unlink(missing_ok=True)
+                        name = p["extractor"]
+                        status, rows = _rows(name, p["meta"], _merge_units(name, p["outcomes"]), ",".join(sorted(p["vids"])))
+                        absorb(rows, {(name, status): 1})
+                        log(f"[extract] {key[0].parent.name}/{key[0].name} {name}: {status} "
+                            f"[{p['act'].split(':')[1]}], {len(rows[name])} rows, {len(p['units'])} parts, "
+                            f"{time.time() - p['t0']:.0f}s")
+                finished += 1
+                if finished % flush_every == 0:
+                    flush()
+        ex.shutdown(wait=True)                 # all done: let the idle workers exit normally
+    except BrokenProcessPool as exc:
+        raise RuntimeError("a worker process died (most likely out of memory): rerun with fewer --workers; the "
+                           "finished hours are kept") from exc
+    finally:
+        procs = list((getattr(ex, "_processes", None) or {}).values())
+        ex.shutdown(wait=False, cancel_futures=True)
+        for pr in procs:                       # interrupted: do not wait for the running hours
+            if pr.is_alive():
+                pr.terminate()
+        shutil.rmtree(scratch, ignore_errors=True)
+        for sg, h in old_handlers.items():
+            signal.signal(sg, h)
+        for v, old in saved.items():
+            if old is None:
+                os.environ.pop(v, None)
+            else:
+                os.environ[v] = old
+
+
 def report(db: Database, extractors=None) -> pd.DataFrame:
     """Coverage per run x extractor against the registry, for the current definitions."""
     params, validation, registry = db.params, db.validation, db.registry
