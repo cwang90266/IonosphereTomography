@@ -99,6 +99,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from Parameterization.Parameterization import is_spline_style
 
 # =============================================================================
 # USER CONFIGURATION
@@ -158,6 +159,9 @@ DEFAULT_STYLES = [
     "SPLINE_pow2",
     
 ]  # === Edit here ===
+
+# Set the spline grid altitude
+SPLINE_ALTITUDE_GRID = np.arange(60.,901.,10.)
 
 # Optional reference-run label for reusing the exact hourly IRI ensemble.
 # Set "" or None to disable reference-IRI reuse.
@@ -1121,6 +1125,9 @@ def make_precheck_cfg(
     piq_kwargs["podtc_dir"] = str(piq_dir)
     cosmic2_kwargs = dict(RO_KWARGS_TEMPLATE)
     cosmic2_kwargs["podtc_dir"] = str(cosmic2_dir)
+    altitude_grid = (SPLINE_ALTITUDE_GRID if any(is_spline_style(s) for s in DEFAULT_STYLES)
+        else default_altitude_grid()
+    )
     return CycleConfig(
         start_time=start.isoformat(),
         end_time=end.isoformat(),
@@ -1136,6 +1143,7 @@ def make_precheck_cfg(
         ro_kwargs=piq_kwargs,
         cosmic2_kwargs=cosmic2_kwargs,
         ro_observations_output_path=str(ro_output_path),
+        altitude_grid=altitude_grid,
     )
 
 
@@ -1159,6 +1167,9 @@ def make_run_cfg(
     piq_kwargs["podtc_dir"] = str(piq_dir)
     cosmic2_kwargs = dict(RO_KWARGS_TEMPLATE)
     cosmic2_kwargs["podtc_dir"] = str(cosmic2_dir)
+    altitude_grid = (SPLINE_ALTITUDE_GRID if any(is_spline_style(s) for s in DEFAULT_STYLES)
+        else default_altitude_grid()
+    )
 
     # no_boost: build a fresh IRI2020 ensemble for this hour.
     # boosted : reuse the exact saved no-boost IRI ensemble for a controlled A/B
@@ -1210,6 +1221,7 @@ def make_run_cfg(
         cosmic2_kwargs=cosmic2_kwargs,
         # Reuse the exact accepted/QC'd RO set from the precheck.
         ro_observations_path=str(ro_observations_path),
+        altitude_grid=altitude_grid,
         # Run package ISR comparison only for stations that are both inside
         # the current tomography ROI and have an Ne profile in this hour.
         isr_file_path=(
