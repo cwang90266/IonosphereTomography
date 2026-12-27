@@ -99,7 +99,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from Parameterization.Parameterization import is_spline_style
 
 # =============================================================================
 # USER CONFIGURATION
@@ -190,6 +189,7 @@ from Assimilation_Cycle import cycle_driver as cycle_driver_module
 from Assimilation_Cycle import package_run as package_run_module
 from Assimilation_Cycle.diagonal_boost import apply_diagonal_boost
 from Parameterization import Parameterized_EDPSamples
+from Parameterization import is_spline_style
 from Assimilation_Cycle import isr_pca_basis as ipb
 from Assimilation_Cycle.isr_comparison import load_isr_dataset, nearest_isr_profile
 from Ensemble_Kalman_Engine import EnsembleState
