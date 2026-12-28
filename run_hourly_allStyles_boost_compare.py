@@ -155,7 +155,7 @@ DEFAULT_STYLES = [
     #"PCA_3D_pow",
     #"PCA_1D_pow",
     "SPLINE_pow1p1",
-    "SPLINE_pow2",
+    "SPLINE_pow_2",
     
 ]  # === Edit here ===
 
@@ -276,7 +276,7 @@ def _styles_tag(styles: list[str]) -> str:
         "SPLINE_Linear": "SPLlin",
         "SPLINE_log10": "SPLlog",
         "SPLINE_pow1p1": "SPLp11",
-        "SPLINE_pow2": "SPLp2",
+        "SPLINE_pow_2": "SPLp2",
 
     }
     unknown = [s for s in styles if s not in abbreviations]
@@ -374,7 +374,7 @@ ALL_STYLE_DISPLAY = {
     "PCA_3D_pow": "IRI-trained PCA_3D_pow",
     "PCA_1D_pow": "IRI-trained PCA_1D_pow",
     "SPLINE_pow1p1": "Power Law Spline with alpha set to 1.1",
-    "SPLINE_pow2": "Power Law Spline with alpha set to 2",
+    "SPLINE_pow_2": "Power Law Spline with alpha set to 2",
 }
 
 # Base retaining thresholds before PCA_DISCARD_SCALE is applied.
