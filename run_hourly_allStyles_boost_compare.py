@@ -2291,6 +2291,9 @@ def main():
                     "mil_in_roi": bool(
                         "MIL" in locals().get("active_isr_datasets", {})
                     ),
+                    "jic_in_roi": bool(
+                        "JIC" in locals().get("active_isr_datasets", {})
+                    ), ### TODO: update to loop over the available sites automatically instead
                     "tro_isr_available": bool(
                         locals().get("isr_matches", {}).get("TRO") is not None
                     ),
@@ -2299,6 +2302,9 @@ def main():
                     ),
                     "mil_isr_available": bool(
                         locals().get("isr_matches", {}).get("MIL") is not None
+                    ),
+                    "jic_isr_available": bool(
+                        locals().get("isr_matches", {}).get("JIC") is not None
                     ),
                     "n_isr_stations": int(
                         locals().get("n_isr_stations", 0)
