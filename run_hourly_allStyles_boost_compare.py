@@ -113,8 +113,8 @@ COSMIC2_ROOT = Path("/home/pyxis/Test/2026-10-13_ionosphere_tomography/podTc2/co
 ISR_DIR = Path("/home/pyxis/Test/2026-10-13_ionosphere_tomography/ISR_data")  # === Edit here ===
 OUTPUT_ROOT = Path("/mnt/tmp-sbem-ionosphere-tomography/tomography_output")  # === Edit here ===
 
-# Tomography center: switch between "MIL", "TRO", and "SVL". center lat lon will auto update below yo!
-CENTER_SITE = "MIL"  # === Edit here ===  switch between MIL/TRO/SVL
+# Tomography center: switch between "MIL", "TRO", "JIC", and "SVL". center lat lon will auto update below
+CENTER_SITE = "JIC"  # === Edit here ===  switch between MIL/TRO/SVL/JIC
 
 # Campaign date range used in LABEL_OF_EACH_RUN and RUN_MESSAGE.Example below becomes "oct1417_2025".
 RUN_DATE_RANGE = ("2025-08-25", "2025-08-29")  # === Edit here ===
@@ -201,6 +201,7 @@ CENTER_COORDS = {
     "MIL": (42.6195, -71.4917),  # Millstone Hill
     "TRO": (69.6000, 19.2000),   # Tromso
     "SVL": (78.1530, 16.0290),   # Svalbard
+    "JIC": (-11.7386,-76.7050), # Jicamarca
 }
 
 CENTER_SITE = str(CENTER_SITE).strip().upper()
@@ -324,6 +325,7 @@ RUN_MESSAGE = LABEL_OF_EACH_RUN # ===Edit here (maybe not, Kevin)===
 TRO_ISR_FILE = ISR_DIR / "TROISR2025_nonan.nc"
 SVL_ISR_FILE = ISR_DIR / "SVLISR2025_nonan.nc"
 MIL_ISR_FILE = ISR_DIR / "MILISR2025_nonan.nc"
+JIC_ISR_FILE = ISR_DIR / "JICISR2025_nonan.nc"
 
 # All supported ISR validation inputs. The driver automatically uses only
 # stations whose site lies inside the current tomography ROI.
@@ -331,6 +333,7 @@ ISR_FILES = {
     "TRO": TRO_ISR_FILE,
     "SVL": SVL_ISR_FILE,
     "MIL": MIL_ISR_FILE,
+    "JIC": JIC_ISR_FILE,
 }
 
 # Optional ionosonde calibration overlay (CycleConfig.ionosonde_file_path):
@@ -350,11 +353,13 @@ TRO_IONOSONDE_FILE = ("/home/pyxis/Test/2026-10-13_ionosphere_tomography/ionoson
 SVL_IONOSONDE_FILE = None  # === Edit here ===
 MIL_IONOSONDE_FILE = ("/home/pyxis/Test/2026-10-13_ionosphere_tomography/ionosonde/" +
     "MILIonosonde_Ne_Aug2530_2025.nc") # === Edit here === e.g. ISR_DIR / "MILIONO_Aug2530_2025.nc"
+JIC_IONOSONDE_FILE = None
 
 IONOSONDE_FILES = {
     "TRO": TRO_IONOSONDE_FILE,
     "SVL": SVL_IONOSONDE_FILE,
     "MIL": MIL_IONOSONDE_FILE,
+    "JIC": JIC_IONOSONDE_FILE,
 }
 
 # PCA_1D_10ex_ISR training artifacts.
@@ -1873,6 +1878,7 @@ def main():
                     "tro_in_roi": bool("TRO" in active_isr_datasets),
                     "svl_in_roi": bool("SVL" in active_isr_datasets),
                     "mil_in_roi": bool("MIL" in active_isr_datasets),
+                    "jic_in_roi": bool("JIC" in active_isr_datasets),
                     "tro_isr_available": bool(
                         "TRO" in isr_matches and isr_matches["TRO"] is not None
                     ),
@@ -1882,6 +1888,9 @@ def main():
                     "mil_isr_available": bool(
                         "MIL" in isr_matches and isr_matches["MIL"] is not None
                     ),
+                    "jic_isr_available": bool(
+                        "JIC" in isr_matches and isr_matches["JIC"] is not None
+                    ), ### TODO: loop over all ISR sites and form booleans from in loop somehow
                     "n_isr_stations": int(n_isr_stations),
                     "n_ro_profiles": int(n_ro),
                     "n_tec_rays": int(n_tec),
