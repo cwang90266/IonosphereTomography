@@ -117,7 +117,8 @@ OUTPUT_ROOT = Path("/mnt/tmp-sbem-ionosphere-tomography/tomography_output")  # =
 CENTER_SITE = "JIC"  # === Edit here ===  switch between MIL/TRO/SVL/JIC
 
 # Campaign date range used in LABEL_OF_EACH_RUN and RUN_MESSAGE.Example below becomes "oct1417_2025".
-RUN_DATE_RANGE = ("2025-08-25", "2025-08-29")  # === Edit here ===
+RUN_DATE_RANGE = ("2025-01-22", "2025-01-26")  # === Edit here ===
+##### TODO: take date range from python script input arguments
 
 # Observation ROI radius, also dynamic to run label and message
 ROI_RADIUS_KM = 3000.0  # === Edit here ===
